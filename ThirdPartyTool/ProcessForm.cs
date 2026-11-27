@@ -3235,15 +3235,25 @@ namespace ThirdPartyTool
                         }
 
                         // ---- 2. lines --------------------------------------------------------------------------
+                        // Like the POS (RegenerateDeletedGroupIdsAndBuildDetailIdList), the refunded rows of an item group
+                        // get one new GroupID: they must never share it with rows that stay on the ticket, because the
+                        // POS sums Final* per GroupID (UpdateFinalSaleReceipt) and would copy the kept totals onto them.
+                        Dictionary<string, string> refundGroupIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         foreach (ObjectValues item in requestModel.objectValues)
                         {
+                            DataRow line = before.Lines.Rows.Cast<DataRow>().First(r => string.Equals(r["SaleReceiptDetailID"].ToString(), item.SaleReceiptDetailID?.ToString(), StringComparison.OrdinalIgnoreCase));
+                            string oldGroupID = Utility.GetStringFromRow("GroupID", line);
+                            if (!refundGroupIds.TryGetValue(oldGroupID, out string refundGroupID))
+                                refundGroupIds[oldGroupID] = refundGroupID = Guid.NewGuid().ToString();
+
                             if (item.IsPartialRefund)
                             {
-                                SplitRefundedQuantity(sqlCommand, item, hasTaxDetails);
+                                SplitRefundedQuantity(sqlCommand, item, hasTaxDetails, refundGroupID);
                                 continue;
                             }
 
-                            int rows = ExecuteLoggedCount(sqlCommand, "update SaleReceiptDetails set ReturnCode = -113, Status = 2 where SaleReceiptDetailID = @id and Status <> 2",
+                            int rows = ExecuteLoggedCount(sqlCommand, "update SaleReceiptDetails set ReturnCode = -113, Status = 2, GroupID = @g where SaleReceiptDetailID = @id and Status <> 2",
+                                new SqlParameter("@g", refundGroupID),
                                 new SqlParameter("@id", item.SaleReceiptDetailID));
                             if (rows != 1)
                                 throw new RefundStop("An item was refunded at the same time by someone else. Nothing was changed.");
@@ -3262,9 +3272,19 @@ namespace ThirdPartyTool
                             new SqlParameter("@id", receipt["SaleReceiptID"]));
 
                         // ---- 4. the chosen payment -------------------------------------------------------------
-                        ExecuteLogged(sqlCommand, "update SaleReceiptPaymentDetails set AmountTendered = @a where SaleReceiptPaymentDetailID = @id",
-                            new SqlParameter("@a", Utility.GetDecimalFromRow("AmountTendered", payment) - refundTotal),
-                            new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]));
+                        decimal newTendered = Utility.GetDecimalFromRow("AmountTendered", payment) - refundTotal;
+                        // Card fee recalculated like the POS refund; the payment and the card row keep the same value.
+                        decimal? newFee = before.IsCard ? RefundMerchantFee(sqlCommand, payment, sale, newTendered) : null;
+                        bool paymentHasFee = payment.Table.Columns.Contains("MerchantFee");
+                        if (newFee.HasValue && paymentHasFee)
+                            ExecuteLogged(sqlCommand, "update SaleReceiptPaymentDetails set AmountTendered = @a, MerchantFee = @fee where SaleReceiptPaymentDetailID = @id",
+                                new SqlParameter("@a", newTendered),
+                                new SqlParameter("@fee", newFee.Value),
+                                new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]));
+                        else
+                            ExecuteLogged(sqlCommand, "update SaleReceiptPaymentDetails set AmountTendered = @a where SaleReceiptPaymentDetailID = @id",
+                                new SqlParameter("@a", newTendered),
+                                new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]));
 
                         // ---- 5. card Sale (Sale and PreAuth alike) + its batch ----------------------------------
                         if (before.IsCard)
@@ -3290,9 +3310,8 @@ namespace ThirdPartyTool
                             follow("SubTotal", Utility.GetDecimalFromRow("SubTotal", sale) - (refundTotal - refundTax));
                             follow("TaxAmount", Utility.GetDecimalFromRow("TaxAmount", sale) - refundTax);
                             follow("TotalAmount", Utility.GetDecimalFromRow("TotalAmount", sale) - refundTotal);
-                            decimal oldFee = Utility.GetDecimalFromRow("MerchantFee", sale);
-                            if (oldFee != 0 && oldTotal != 0)
-                                follow("MerchantFee", Math.Round(oldFee * newSaleTotal / oldTotal, 2, MidpointRounding.AwayFromZero));
+                            if (newFee.HasValue)
+                                follow("MerchantFee", newFee.Value);
 
                             ExecuteLogged(sqlCommand, $"update {merchantDb}.dbo.TransactionDetail set {set} where ID = @id", p.ToArray());
 
@@ -3324,6 +3343,19 @@ namespace ThirdPartyTool
                             decimal linkBefore = Utility.GetDecimalFromRow("Amount", sale) - Utility.GetDecimalFromRow("AmountTendered", payment);
                             decimal linkAfter = Utility.GetDecimalFromRow("Amount", after.Sale) - Utility.GetDecimalFromRow("AmountTendered", after.Payment);
                             expect("Card amount - payment", linkAfter, linkBefore);
+                            if (newFee.HasValue && paymentHasFee)
+                            {
+                                expect("Payment merchant fee", Utility.GetDecimalFromRow("MerchantFee", after.Payment), newFee.Value);
+                                if (after.Sale.Table.Columns.Contains("MerchantFee") && after.Sale["MerchantFee"] != DBNull.Value)
+                                    expect("Card merchant fee = payment merchant fee", Utility.GetDecimalFromRow("MerchantFee", after.Sale), Utility.GetDecimalFromRow("MerchantFee", after.Payment));
+                            }
+                        }
+                        foreach (var regrouped in refundGroupIds)
+                        {
+                            // Refunded rows never share a GroupID with rows that stay on the ticket.
+                            int mixed = after.Lines.Rows.Cast<DataRow>().Count(r => Utility.GetStringFromRow("GroupID", r) == regrouped.Value && Utility.GetIntFromRow("Status", r) != 2);
+                            if (mixed > 0)
+                                gaps.Add($"{mixed} kept line(s) ended up in the refunded group {regrouped.Value}");
                         }
                         if (gaps.Count > 0)
                             throw new RefundStop("The refund did not add up, nothing was changed:" + Environment.NewLine + string.Join(Environment.NewLine, gaps));
@@ -3334,13 +3366,15 @@ namespace ThirdPartyTool
                         foreach (ObjectValues item in requestModel.objectValues)
                         {
                             DataRow line = before.Lines.Rows.Cast<DataRow>().First(r => string.Equals(r["SaleReceiptDetailID"].ToString(), item.SaleReceiptDetailID?.ToString(), StringComparison.OrdinalIgnoreCase));
-                            groups.Add(Utility.GetStringFromRow("GroupID", line));
+                            string oldGroupID = Utility.GetStringFromRow("GroupID", line);
+                            groups.Add(oldGroupID);
+                            groups.Add(refundGroupIds[oldGroupID]);
                             refunded.Add($"{Utility.GetStringFromRow("Description", line)} x{item.RefundQuantity:0.##}" + (item.IsPartialRefund ? $" of {item.Quantity:0.##}" : ""));
                         }
                         Func<RefundCheck, object> snapshot = s => new
                         {
                             Ticket = AuditLog.Pick(s.Receipt, "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "TaxAmount", "PaidAmount", "SaleReceiptOriginalInfo"),
-                            Payment = AuditLog.Pick(s.Payment, "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "CreditCardTransactionID", "CreditCardTransactionType"),
+                            Payment = AuditLog.Pick(s.Payment, "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "MerchantFee", "CreditCardTransactionID", "CreditCardTransactionType"),
                             CardTransaction = s.IsCard ? AuditLog.Pick(s.Sale, "ID", "Number", "TranType", "Amount", "Total", "AuthorizeAmount", "SubTotal", "TaxAmount", "TotalAmount", "MerchantFee", "BatchUnique", "BatchTotal") : null,
                             Lines = s.Lines.Rows.Cast<DataRow>().Where(r => groups.Contains(Utility.GetStringFromRow("GroupID", r)))
                                 .Select(r => AuditLog.Pick(r, "SaleReceiptDetailID", "Description", "Quantity", "ExtendedPrice", "TaxAmount", "Status", "ReturnCode")).ToList(),
@@ -3510,6 +3544,33 @@ namespace ThirdPartyTool
             return state;
         }
 
+        /// <summary>
+        /// Card fee after the refund, worked out like the POS refund (RedistributeRefundPaymentsForSelectedPayment →
+        /// Configuration.CalculateMerchantFee): round((AmountTendered + SVCFeeAmount + Gratuity) × MerchantFeePercent / 100, 2),
+        /// 0 when that amount is 0 or less; the store rate (CreditCardConfigValue.MerchantFee) when the payment has no percent.
+        /// Null (fees left alone) when neither the payment nor the card row carries a fee, so a fee is never invented.
+        /// </summary>
+        private static decimal? RefundMerchantFee(SqlCommand sqlCommand, DataRow payment, DataRow sale, decimal newTendered)
+        {
+            Func<DataRow, string, decimal> value = (row, column) =>
+                row != null && row.Table.Columns.Contains(column) ? Utility.GetDecimalFromRow(column, row) : 0;
+
+            if (value(payment, "MerchantFee") == 0 && value(sale, "MerchantFee") == 0)
+                return null;
+
+            decimal amount = newTendered + value(payment, "SVCFeeAmount") + value(payment, "Gratuity");
+            decimal percent = value(payment, "MerchantFeePercent");
+            if (percent > 0)
+                return amount <= 0 ? 0 : Math.Round(amount * (percent / 100), 2);
+
+            // No rate stored on the payment (older rows): the POS falls back to the store rate, without the amount guard.
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = "if object_id('Configurations') is not null " +
+                "select top 1 ConfigurationValue from Configurations where ConfigurationName = 'CreditCardConfigValue.MerchantFee'";
+            decimal storeRate = Utility.GetDecimalFromObject(sqlCommand.ExecuteScalar());
+            return Math.Round(amount * (storeRate / 100), 2);
+        }
+
         /// <summary>The JSON the POS refund screen stamps into SaleReceiptOriginalInfo (SaleReceipt_New.ConvertSaleMouleToString).</summary>
         private static string BuildOriginalInfo(SqlCommand sqlCommand, DataRow receipt)
         {
@@ -3607,7 +3668,7 @@ if @batchTotal is not null
         /// quantity and the refunded share is saved as a copy with Status = 2 / ReturnCode = -113.
         /// Its SaleReceiptDetailTaxDetails rows are split the same way.
         /// </summary>
-        private void SplitRefundedQuantity(SqlCommand sqlCommand, ObjectValues item, bool hasTaxDetails)
+        private void SplitRefundedQuantity(SqlCommand sqlCommand, ObjectValues item, bool hasTaxDetails, string refundGroupID)
         {
             DataTable dtDetail = LoadRows(sqlCommand, "select * from SaleReceiptDetails where SaleReceiptDetailID = @id", item.SaleReceiptDetailID);
             if (dtDetail.Rows.Count == 0)
@@ -3623,6 +3684,7 @@ if @batchTotal is not null
             Dictionary<string, object> copy = new Dictionary<string, object>
             {
                 ["SaleReceiptDetailID"] = refundedDetailID,
+                ["GroupID"] = refundGroupID,
                 ["Quantity"] = item.RefundQuantity,
                 ["ExtendedPrice"] = item.RefundExtendedPrice,
                 ["TaxAmount"] = item.RefundTaxAmount,
