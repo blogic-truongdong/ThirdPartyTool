@@ -31,6 +31,9 @@ namespace ThirdPartyTool.SaleReceipt
             pnlRefundItemContainer.Layout += (s, e) => AlignColumnHeaders();
         }
 
+        /// <summary>Comp lines keep their price on the row but are not paid for: refunding them gives no money back.</summary>
+        private readonly System.Collections.Generic.HashSet<string> compDetailIDs = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         private static readonly Color RefundRed = Color.FromArgb(220, 38, 38);
         private static readonly Color DisabledBack = Color.FromArgb(229, 231, 235);
         private static readonly Color DisabledText = Color.FromArgb(156, 163, 175);
@@ -75,12 +78,14 @@ namespace ThirdPartyTool.SaleReceipt
                     if (refundItem.IsSelectedItem)
                     {
                         selectedItems++;
+                        if (compDetailIDs.Contains(refundItem.SaleReceiptDetailID?.ToString() ?? ""))
+                            continue;
                         totalAmount += refundItem.RefundExtendedPrice + refundItem.RefundTaxAmount;
                         amount += refundItem.RefundExtendedPrice;
                         tax += refundItem.RefundTaxAmount;
                     }
                 }
-                else if (refundModifier != null && refundModifier.IsSelectedItem)
+                else if (refundModifier != null && refundModifier.IsSelectedItem && !compDetailIDs.Contains(refundModifier.SaleReceiptDetailID?.ToString() ?? ""))
                 {
                     totalAmount += refundModifier.RefundExtendedPrice + refundModifier.RefundTaxAmount;
                     amount += refundModifier.RefundExtendedPrice;
@@ -162,9 +167,13 @@ namespace ThirdPartyTool.SaleReceipt
                 }
 
                 pnlRefundItemContainer.Controls.Clear();
+                compDetailIDs.Clear();
 
                 foreach (DataRow item in dtSaleReceiptDetails.Rows)
                 {
+                    if (dtSaleReceiptDetails.Columns.Contains("IsCompItem") && item["IsCompItem"] != DBNull.Value && Convert.ToBoolean(item["IsCompItem"]))
+                        compDetailIDs.Add(Utility.GetStringFromRow("SaleReceiptDetailID", item));
+
                     var PriceInitial = Utility.GetStringFromRow("PriceInitial", item);
                     if (string.IsNullOrWhiteSpace(PriceInitial) || PriceInitial == "P")
                     {
@@ -358,7 +367,18 @@ namespace ThirdPartyTool.SaleReceipt
                 if (requestModel.objectValues.Count == 0)
                     return;
 
-                ConfirmDialogForm confirmFirmDialog = new ConfirmDialogForm(Const.ConfirmTitle, $"Are you sure you want to refund {Utility.ConvertDecimalToMoneyString(requestModel.TotalAmount)} on ticket #{MainSaleReceiptNumber}?");
+                // What the customer gets back for the items (comp lines were not paid for).
+                decimal itemsMoney = 0;
+                foreach (ObjectValues value in requestModel.objectValues)
+                    if (!compDetailIDs.Contains(value.SaleReceiptDetailID?.ToString() ?? ""))
+                        itemsMoney += value.RefundExtendedPrice + value.RefundTaxAmount;
+                bool hasFees = false;
+                foreach (DataRow payment in dtSaleReceiptPaymentDetails.Rows)
+                    foreach (string column in new[] { "SVCFeeAmount", "CashDiscountAmount", "PaidServiceFee" })
+                        if (dtSaleReceiptPaymentDetails.Columns.Contains(column) && Utility.GetDecimalFromRow(column, payment) != 0)
+                            hasFees = true;
+                string feeNote = hasFees ? Environment.NewLine + "The SVC fee / cash discount / service charges on the ticket are worked out again the way the POS does." : "";
+                ConfirmDialogForm confirmFirmDialog = new ConfirmDialogForm(Const.ConfirmTitle, $"Are you sure you want to refund {Utility.ConvertDecimalToMoneyString(itemsMoney)} of items on ticket #{MainSaleReceiptNumber}?{feeNote}");
                 var result = confirmFirmDialog.ShowDialog();
                 if (result == DialogResult.No)
                     return;
