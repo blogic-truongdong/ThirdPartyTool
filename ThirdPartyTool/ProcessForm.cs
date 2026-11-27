@@ -3335,9 +3335,12 @@ namespace ThirdPartyTool
                                 RecalculateBatch(sqlCommand, merchantDb, batchUnique);
                         }
 
+                        // ---- 5b. card fee shared out again over the items left (POS AddOrUpdateItemMerchantFeeDetails) ----
+                        List<string> breakdownGaps = RebuildMerchantFeeBreakdown(sqlCommand, receipt["SaleReceiptID"], hasTaxDetails);
+
                         // ---- 6. check the result against what was read at the start ------------------------------
                         RefundCheck after = ReadRefundState(sqlCommand, merchantDb, hasTaxDetails);
-                        List<string> gaps = new List<string>();
+                        List<string> gaps = new List<string>(breakdownGaps);
                         Action<string, decimal, decimal> expect = (what, actual, expected) =>
                         {
                             if (Math.Abs(actual - expected) > 0.005m) gaps.Add($"{what}: {actual:0.00} (expected {expected:0.00})");
@@ -3567,6 +3570,182 @@ namespace ThirdPartyTool
         /// 0 when that amount is 0 or less; the store rate (CreditCardConfigValue.MerchantFee) when the payment has no percent.
         /// Null (fees left alone) when neither the payment nor the card row carries a fee, so a fee is never invented.
         /// </summary>
+        /// <summary>
+        /// The POS shares the card fee out over the items again after a refund (SaleReceipt_New.AddOrUpdateItemMerchantFeeDetails,
+        /// PS-2528). Same allocation here, inside the refund transaction: the ticket's three breakdown tables are cleared and each
+        /// payment's item + tax fee is split by ExtendedPrice / TaxAmount of the lines still on the ticket, the rounding cent going
+        /// to the last line by Range. Returns what did not add up. Nothing is done on databases without the breakdown tables.
+        /// </summary>
+        private static List<string> RebuildMerchantFeeBreakdown(SqlCommand cmd, object saleReceiptID, bool hasTaxDetails)
+        {
+            List<string> gaps = new List<string>();
+            cmd.Parameters.Clear();
+            cmd.CommandText = "select case when object_id('SaleReceiptDetailMerchantFeeDetails') is not null and object_id('SaleReceiptDetailTaxMerchantFeeDetails') is not null " +
+                "and object_id('SaleReceiptDetailCustomFeeMerchantFeeDetails') is not null then 1 else 0 end";
+            if (Convert.ToInt32(cmd.ExecuteScalar()) != 1)
+                return gaps;
+
+            DataTable payments = LoadRows(cmd, "select * from SaleReceiptPaymentDetails where SaleReceiptID = @id", saleReceiptID);
+            DataTable items = LoadRows(cmd, "select SaleReceiptDetailID, ItemID, ISNULL(ExtendedPrice, 0) ExtendedPrice, [Range] from SaleReceiptDetails " +
+                "where SaleReceiptID = @id and Status not in (2, 98) and ISNULL(ExtendedPrice, 0) <> 0", saleReceiptID);
+            DataTable taxes = hasTaxDetails
+                ? LoadRows(cmd, "select SaleReceiptDetailTaxDetailID, SaleReceiptDetailID, ItemID, TaxCodeID, ISNULL(TaxRate, 0) TaxRate, ISNULL(TaxAmount, 0) TaxAmount, [Range] " +
+                    "from SaleReceiptDetailTaxDetails where SaleReceiptID = @id and Status not in (2, 98) and ISNULL(TaxAmount, 0) <> 0", saleReceiptID)
+                : new DataTable();
+
+            decimal netExt = items.Rows.Cast<DataRow>().Sum(r => Utility.GetDecimalFromRow("ExtendedPrice", r));
+            decimal netTax = taxes.Rows.Cast<DataRow>().Sum(r => Utility.GetDecimalFromRow("TaxAmount", r));
+            int baseSign = netExt + netTax < 0 ? -1 : 1;
+            decimal totalExt = netExt * baseSign;
+            decimal totalTax = netTax * baseSign;
+            decimal totalBase = totalExt + totalTax;
+
+            List<string> itemValues = new List<string>(), taxValues = new List<string>(), customValues = new List<string>();
+            Dictionary<long, decimal> expected = new Dictionary<long, decimal>();
+            foreach (DataRow pr in payments.Rows)
+            {
+                decimal budget = RowValue(pr, "MerchantFee") - RowValue(pr, "MerchantFeeForTip") - RowValue(pr, "MerchantFeeForServiceFee")
+                    - RowValue(pr, "MerchantFeeForAreaFeeAmount") - RowValue(pr, "MerchantFeeForPartyServiceFeeAmount") - RowValue(pr, "MerchantFeeForAutoGratuityAmount")
+                    - RowValue(pr, "MerchantFeeForServiceFeeTaxAmount") - RowValue(pr, "MerchantFeeForAreaFeeTaxAmount")
+                    - RowValue(pr, "MerchantFeeForPartyServiceFeeTaxAmount") - RowValue(pr, "MerchantFeeForAutoGratuityTaxAmount");
+                if (budget <= 0)
+                    continue;
+
+                long pid = Convert.ToInt64(pr["SaleReceiptPaymentDetailID"]);
+                decimal rate = RowValue(pr, "MerchantFeePercent");
+
+                decimal customBaseSigned = RowValue(pr, "SVCFeeAmount") - RowValue(pr, "SVCFeeForServiceCharge");
+                decimal customBase = Math.Max(customBaseSigned * baseSign, 0);
+                decimal customFee = 0;
+                if (customBase > 0 && totalBase + customBase > 0)
+                    customFee = Math.Min(PosRoundUp(budget * customBase / (totalBase + customBase)), budget);
+                if (customFee != 0)
+                    customValues.Add($"(NEWID(), @id, {pid}, {Inv(customBaseSigned)}, {Inv(customFee * baseSign)}, {Inv(rate)}, GETDATE())");
+
+                decimal forItemTax = budget - customFee;
+                decimal shared = customFee;
+                if (totalBase > 0 && forItemTax > 0)
+                {
+                    decimal itemBudget, taxBudget;
+                    if (totalExt <= 0) { itemBudget = 0; taxBudget = forItemTax; }
+                    else if (totalTax <= 0) { itemBudget = forItemTax; taxBudget = 0; }
+                    else
+                    {
+                        itemBudget = Math.Min(PosRoundUp(forItemTax * totalExt / totalBase), forItemTax);
+                        taxBudget = forItemTax - itemBudget;
+                    }
+
+                    decimal[] itemFees = SplitFee(items, "ExtendedPrice", totalExt, itemBudget, baseSign);
+                    for (int i = 0; i < itemFees.Length; i++)
+                    {
+                        if (itemFees[i] == 0) continue;
+                        DataRow r = items.Rows[i];
+                        itemValues.Add($"(NEWID(), @id, '{r["SaleReceiptDetailID"]}', {pid}, {GuidOrNull(r["ItemID"])}, {Inv(Utility.GetDecimalFromRow("ExtendedPrice", r))}, " +
+                            $"{Inv(itemFees[i] * baseSign)}, {Inv(rate)}, GETDATE())");
+                    }
+
+                    decimal[] taxFees = SplitFee(taxes, "TaxAmount", totalTax, taxBudget, baseSign);
+                    for (int i = 0; i < taxFees.Length; i++)
+                    {
+                        if (taxFees[i] == 0) continue;
+                        DataRow r = taxes.Rows[i];
+                        string taxCode = Utility.GetStringFromRow("TaxCodeID", r);
+                        taxValues.Add($"(NEWID(), @id, '{r["SaleReceiptDetailID"]}', '{r["SaleReceiptDetailTaxDetailID"]}', {pid}, {GuidOrNull(r["ItemID"])}, " +
+                            $"{(string.IsNullOrEmpty(taxCode) ? "NULL" : "'" + taxCode.Replace("'", "''") + "'")}, {Inv(Utility.GetDecimalFromRow("TaxRate", r))}, " +
+                            $"{Inv(Utility.GetDecimalFromRow("TaxAmount", r))}, {Inv(taxFees[i] * baseSign)}, {Inv(rate)}, GETDATE())");
+                    }
+                    shared += itemFees.Sum() + taxFees.Sum();
+                }
+                expected[pid] = shared * baseSign;
+            }
+
+            string sql = "delete from SaleReceiptDetailMerchantFeeDetails where SaleReceiptID = @id; " +
+                "delete from SaleReceiptDetailTaxMerchantFeeDetails where SaleReceiptID = @id; " +
+                "delete from SaleReceiptDetailCustomFeeMerchantFeeDetails where SaleReceiptID = @id; " +
+                InsertBatch("SaleReceiptDetailMerchantFeeDetails",
+                    "ID, SaleReceiptID, SaleReceiptDetailID, SaleReceiptPaymentDetailID, ItemID, BaseAmount, MerchantFeeForItem, MerchantFeeRate, CreatedDate", itemValues) +
+                InsertBatch("SaleReceiptDetailTaxMerchantFeeDetails",
+                    "ID, SaleReceiptID, SaleReceiptDetailID, SaleReceiptDetailTaxDetailID, SaleReceiptPaymentDetailID, ItemID, TaxCodeID, TaxRate, BaseAmount, MerchantFeeForTax, MerchantFeeRate, CreatedDate", taxValues) +
+                InsertBatch("SaleReceiptDetailCustomFeeMerchantFeeDetails",
+                    "ID, SaleReceiptID, SaleReceiptPaymentDetailID, BaseAmount, MerchantFeeForCustomFee, MerchantFeeRate, CreatedDate", customValues);
+            ExecuteLogged(cmd, sql, new SqlParameter("@id", saleReceiptID));
+
+            // What was written must share out exactly the fee of each payment.
+            DataTable written = LoadRows(cmd, "select SaleReceiptPaymentDetailID pid, sum(fee) fee from (" +
+                "select SaleReceiptPaymentDetailID, MerchantFeeForItem fee from SaleReceiptDetailMerchantFeeDetails where SaleReceiptID = @id union all " +
+                "select SaleReceiptPaymentDetailID, MerchantFeeForTax from SaleReceiptDetailTaxMerchantFeeDetails where SaleReceiptID = @id union all " +
+                "select SaleReceiptPaymentDetailID, MerchantFeeForCustomFee from SaleReceiptDetailCustomFeeMerchantFeeDetails where SaleReceiptID = @id) x " +
+                "group by SaleReceiptPaymentDetailID", saleReceiptID);
+            foreach (var payment in expected)
+            {
+                decimal actual = written.Rows.Cast<DataRow>().Where(r => Convert.ToInt64(r["pid"]) == payment.Key).Sum(r => Utility.GetDecimalFromRow("fee", r));
+                if (Math.Abs(actual - payment.Value) > 0.005m)
+                    gaps.Add($"Merchant fee per item of payment {payment.Key}: {actual:0.00} (expected {payment.Value:0.00})");
+            }
+            return gaps;
+        }
+
+        /// <summary>One payment's budget shared by weight (POS AppendItem/TaxMerchantFeeInserts + ApplyRemainderByRange).</summary>
+        private static decimal[] SplitFee(DataTable rows, string weightColumn, decimal total, decimal budget, int baseSign)
+        {
+            int n = rows.Rows.Count;
+            decimal[] fees = new decimal[n];
+            if (n == 0 || total <= 0 || budget == 0)
+                return fees;
+
+            int[] ranges = new int[n];
+            decimal used = 0;
+            for (int i = 0; i < n; i++)
+            {
+                DataRow r = rows.Rows[i];
+                fees[i] = PosRoundUp(budget * Utility.GetDecimalFromRow(weightColumn, r) * baseSign / total);
+                ranges[i] = r.Table.Columns.Contains("Range") && !r.IsNull("Range") ? Convert.ToInt32(r["Range"]) : int.MinValue;
+                used += fees[i];
+            }
+
+            decimal remainder = budget - used;
+            if (remainder == 0)
+                return fees;
+            List<int> order = Enumerable.Range(0, n).OrderByDescending(i => fees[i] > 0).ThenByDescending(i => ranges[i]).ToList();
+            if (remainder > 0)
+            {
+                fees[order[0]] += remainder;
+                return fees;
+            }
+            foreach (int i in order)
+            {
+                if (remainder == 0 || fees[i] <= 0) break;
+                decimal take = Math.Min(fees[i], -remainder);
+                fees[i] -= take;
+                remainder += take;
+            }
+            if (remainder != 0)
+                fees[order[0]] += remainder;
+            return fees;
+        }
+
+        /// <summary>Utility.RoundUp of the POS: 2 decimals, a half cent or more goes up (away from zero).</summary>
+        private static decimal PosRoundUp(decimal value)
+        {
+            decimal size = Math.Abs(value);
+            decimal rounded = Math.Round(size, 2);
+            if (rounded < size && size - rounded >= 0.005m)
+                rounded += 0.01m;
+            return value < 0 ? -rounded : rounded;
+        }
+
+        private static string Inv(decimal d) => d.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        private static string GuidOrNull(object value) => value == null || value == DBNull.Value || string.IsNullOrEmpty(value.ToString()) ? "NULL" : "'" + value + "'";
+
+        private static string InsertBatch(string table, string columns, List<string> rows)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int i = 0; i < rows.Count; i += 500)
+                sb.Append($"insert into {table} ({columns}) values ").Append(string.Join(",", rows.Skip(i).Take(500))).Append("; ");
+            return sb.ToString();
+        }
+
         /// <summary>Ticket service charges the POS recalculates on a refund (amounts and their tax).</summary>
         private static readonly string[] ServiceChargeColumns = { "ServiceFee", "ServiceFeeTaxAmount", "ServiceChargeTaxAmount",
             "PartyServiceFeeAmount", "PartyServiceFeeTaxAmount", "AreaFeeAmount", "AreaFeeTaxAmount",
