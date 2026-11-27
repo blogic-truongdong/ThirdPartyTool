@@ -3205,12 +3205,19 @@ namespace ThirdPartyTool
 
                         if (Utility.GetDecimalFromRow("SVCFeeAmount", payment) != 0)
                             throw new RefundStop("This payment has a card surcharge (SVC fee). Refunding it needs a manual fix - contact TruongDS.");
+                        if (RowValue(payment, "CashDiscountAmount") != 0 || RowValue(payment, "CoinDiscountAmount") != 0)
+                            throw new RefundStop("This payment has a cash/coin discount. Refunding it needs a manual fix - contact TruongDS.");
+                        // The POS works service charges out again from the items left after a refund; the tool cannot, so it stops.
+                        if (ServiceChargeColumns.Any(column => RowValue(receipt, column) != 0))
+                            throw new RefundStop("This ticket has a service charge / auto gratuity. Refunding items on it needs a manual fix - contact TruongDS.");
 
                         decimal refundTotal = requestModel.TotalAmount;
                         decimal refundTax = requestModel.TaxAmount;
-                        if (Utility.GetDecimalFromRow("AmountTendered", payment) - refundTotal < 0)
+                        // Cash: AmountTendered is the cash handed over and AmountReturn the change; what the payment really paid is the difference.
+                        decimal paymentPaid = Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn");
+                        if (paymentPaid - refundTotal < 0)
                             throw new RefundStop($"The refund ({Utility.ConvertDecimalToMoneyString(refundTotal)}) is more than the payment " +
-                                $"({Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("AmountTendered", payment))}).");
+                                $"({Utility.ConvertDecimalToMoneyString(paymentPaid)}).");
 
                         DataRow sale = before.Sale;
                         if (before.IsCard)
@@ -3258,8 +3265,10 @@ namespace ThirdPartyTool
                             if (rows != 1)
                                 throw new RefundStop("An item was refunded at the same time by someone else. Nothing was changed.");
 
+                            // SaleReceiptID first: it is the indexed column, so only this ticket's rows are read and locked.
                             if (hasTaxDetails)
-                                ExecuteLogged(sqlCommand, "update SaleReceiptDetailTaxDetails set ReturnCode = -113, Status = 2 where SaleReceiptDetailID = @id",
+                                ExecuteLogged(sqlCommand, "update SaleReceiptDetailTaxDetails set ReturnCode = -113, Status = 2 where SaleReceiptID = @sid and SaleReceiptDetailID = @id",
+                                    new SqlParameter("@sid", receipt["SaleReceiptID"]),
                                     new SqlParameter("@id", item.SaleReceiptDetailID));
                         }
 
@@ -3272,19 +3281,25 @@ namespace ThirdPartyTool
                             new SqlParameter("@id", receipt["SaleReceiptID"]));
 
                         // ---- 4. the chosen payment -------------------------------------------------------------
-                        decimal newTendered = Utility.GetDecimalFromRow("AmountTendered", payment) - refundTotal;
+                        // Like the POS refund: AmountTendered becomes what is still paid and the change is cleared.
+                        decimal newTendered = paymentPaid - refundTotal;
                         // Card fee recalculated like the POS refund; the payment and the card row keep the same value.
                         decimal? newFee = before.IsCard ? RefundMerchantFee(sqlCommand, payment, sale, newTendered) : null;
                         bool paymentHasFee = payment.Table.Columns.Contains("MerchantFee");
+                        string paymentSet = "AmountTendered = @a";
+                        List<SqlParameter> paymentParams = new List<SqlParameter>
+                        {
+                            new SqlParameter("@a", newTendered),
+                            new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]),
+                        };
+                        if (RowValue(payment, "AmountReturn") != 0)
+                            paymentSet += ", AmountReturn = 0";
                         if (newFee.HasValue && paymentHasFee)
-                            ExecuteLogged(sqlCommand, "update SaleReceiptPaymentDetails set AmountTendered = @a, MerchantFee = @fee where SaleReceiptPaymentDetailID = @id",
-                                new SqlParameter("@a", newTendered),
-                                new SqlParameter("@fee", newFee.Value),
-                                new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]));
-                        else
-                            ExecuteLogged(sqlCommand, "update SaleReceiptPaymentDetails set AmountTendered = @a where SaleReceiptPaymentDetailID = @id",
-                                new SqlParameter("@a", newTendered),
-                                new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]));
+                        {
+                            paymentSet += ", MerchantFee = @fee";
+                            paymentParams.Add(new SqlParameter("@fee", newFee.Value));
+                        }
+                        ExecuteLogged(sqlCommand, $"update SaleReceiptPaymentDetails set {paymentSet} where SaleReceiptPaymentDetailID = @id", paymentParams.ToArray());
 
                         // ---- 5. card Sale (Sale and PreAuth alike) + its batch ----------------------------------
                         if (before.IsCard)
@@ -3334,14 +3349,16 @@ namespace ThirdPartyTool
                         expect("Kept lines tax", after.ActiveLinesTax, before.ActiveLinesTax - refundTax);
                         if (hasTaxDetails && before.ActiveTaxRowsTotal == before.ActiveLinesTax)
                             expect("Kept tax rows = kept lines tax", after.ActiveTaxRowsTotal, after.ActiveLinesTax);
-                        expect("Payment", Utility.GetDecimalFromRow("AmountTendered", after.Payment), Utility.GetDecimalFromRow("AmountTendered", payment) - refundTotal);
+                        decimal paidAfter = Utility.GetDecimalFromRow("AmountTendered", after.Payment) - RowValue(after.Payment, "AmountReturn");
+                        expect("Payment", paidAfter, paymentPaid - refundTotal);
+                        expect("Payment change", RowValue(after.Payment, "AmountReturn"), 0);
                         if (before.IsCard)
                         {
                             expect("Card amount", Utility.GetDecimalFromRow("Amount", after.Sale), Utility.GetDecimalFromRow("Amount", sale) - refundTotal);
                             expect("Card total", Utility.GetDecimalFromRow("Total", after.Sale), Utility.GetDecimalFromRow("Total", sale) - refundTotal);
                             // The e-receipt pairs the POS payment with the card row: keep that link exactly as it was.
-                            decimal linkBefore = Utility.GetDecimalFromRow("Amount", sale) - Utility.GetDecimalFromRow("AmountTendered", payment);
-                            decimal linkAfter = Utility.GetDecimalFromRow("Amount", after.Sale) - Utility.GetDecimalFromRow("AmountTendered", after.Payment);
+                            decimal linkBefore = Utility.GetDecimalFromRow("Amount", sale) - paymentPaid;
+                            decimal linkAfter = Utility.GetDecimalFromRow("Amount", after.Sale) - paidAfter;
                             expect("Card amount - payment", linkAfter, linkBefore);
                             if (newFee.HasValue && paymentHasFee)
                             {
@@ -3374,7 +3391,7 @@ namespace ThirdPartyTool
                         Func<RefundCheck, object> snapshot = s => new
                         {
                             Ticket = AuditLog.Pick(s.Receipt, "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "TaxAmount", "PaidAmount", "SaleReceiptOriginalInfo"),
-                            Payment = AuditLog.Pick(s.Payment, "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "MerchantFee", "CreditCardTransactionID", "CreditCardTransactionType"),
+                            Payment = AuditLog.Pick(s.Payment, "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "AmountReturn", "MerchantFee", "CreditCardTransactionID", "CreditCardTransactionType"),
                             CardTransaction = s.IsCard ? AuditLog.Pick(s.Sale, "ID", "Number", "TranType", "Amount", "Total", "AuthorizeAmount", "SubTotal", "TaxAmount", "TotalAmount", "MerchantFee", "BatchUnique", "BatchTotal") : null,
                             Lines = s.Lines.Rows.Cast<DataRow>().Where(r => groups.Contains(Utility.GetStringFromRow("GroupID", r)))
                                 .Select(r => AuditLog.Pick(r, "SaleReceiptDetailID", "Description", "Quantity", "ExtendedPrice", "TaxAmount", "Status", "ReturnCode")).ToList(),
@@ -3550,6 +3567,17 @@ namespace ThirdPartyTool
         /// 0 when that amount is 0 or less; the store rate (CreditCardConfigValue.MerchantFee) when the payment has no percent.
         /// Null (fees left alone) when neither the payment nor the card row carries a fee, so a fee is never invented.
         /// </summary>
+        /// <summary>Ticket service charges the POS recalculates on a refund (amounts and their tax).</summary>
+        private static readonly string[] ServiceChargeColumns = { "ServiceFee", "ServiceFeeTaxAmount", "ServiceChargeTaxAmount",
+            "PartyServiceFeeAmount", "PartyServiceFeeTaxAmount", "AreaFeeAmount", "AreaFeeTaxAmount",
+            "AutoGratuityAmount", "AutoGratuityTaxAmount", "ExtraFeeAmount", "ExtraFeeTaxAmount", "SalesOrderFee" };
+
+        /// <summary>A column that older databases may not have (0 when missing or NULL).</summary>
+        private static decimal RowValue(DataRow row, string column)
+        {
+            return row != null && row.Table.Columns.Contains(column) ? Utility.GetDecimalFromRow(column, row) : 0;
+        }
+
         private static decimal? RefundMerchantFee(SqlCommand sqlCommand, DataRow payment, DataRow sale, decimal newTendered)
         {
             Func<DataRow, string, decimal> value = (row, column) =>
@@ -3716,7 +3744,15 @@ if @batchTotal is not null
             if (!hasTaxDetails)
                 return;
 
-            DataTable dtTax = LoadRows(sqlCommand, "select * from SaleReceiptDetailTaxDetails where SaleReceiptDetailID = @id", item.SaleReceiptDetailID);
+            // SaleReceiptID first: it is the indexed column, so only this ticket's rows are read.
+            DataTable dtTax = new DataTable();
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = "select * from SaleReceiptDetailTaxDetails where SaleReceiptID = @sid and SaleReceiptDetailID = @id";
+            sqlCommand.Parameters.AddWithValue("@sid", detail["SaleReceiptID"]);
+            sqlCommand.Parameters.AddWithValue("@id", detail["SaleReceiptDetailID"]);
+            using (SqlDataReader reader = sqlCommand.ExecuteReader())
+                dtTax.Load(reader);
+            sqlCommand.Parameters.Clear();
             if (dtTax.Rows.Count == 0)
                 return;
 
