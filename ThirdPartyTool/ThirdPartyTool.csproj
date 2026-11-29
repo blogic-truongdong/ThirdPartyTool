@@ -738,6 +738,10 @@
     <Compile Include="ProcessForm.Designer.cs">
       <DependentUpon>ProcessForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="ProcessForm.RestoreVoid.cs">
+      <DependentUpon>ProcessForm.cs</DependentUpon>
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="ProcessFormAsync.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -805,6 +809,9 @@
       <DependentUpon>FinishTicketWithPaymentDetailForm.cs</DependentUpon>
     </Compile>
     <Compile Include="SaleReceipt\PartialRefundItemForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="SaleReceipt\RestoreVoidedTicketForm.cs">
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="SaleReceipt\PartialRefundItemForm.Designer.cs">

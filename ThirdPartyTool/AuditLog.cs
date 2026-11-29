@@ -385,6 +385,7 @@ END";
                 case "RefundTicket":
                 case "SaleReceipt_RefundFullAmount": return "Refund full amount";
                 case "AddTipByTokenReceipt": return "Add tip by sale token";
+                case "RestoreVoidedTicket": return "Restore voided ticket";
                 case "AddTipForPaymentDetail": return "Add tip to payment";
                 case "UpdateServiceChargeBySaleReceiptID": return "Update service charges";
                 case "SettleBatchOffline": return "Settle offline batches";

@@ -59,6 +59,7 @@
             this.btnShowAddTipBySaleToken = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowPartialRefundTicket = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowVoidTicket = new ThirdPartyTool.CustomControl.BLabel_Rounded();
+            this.btnShowRestoreVoidedTicket = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowCloseTicket = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.pnlFinishTicket = new System.Windows.Forms.Panel();
             this.panel1 = new System.Windows.Forms.Panel();
@@ -335,6 +336,7 @@
             this.tlpOption.Controls.Add(this.btnShowFinishTicket, 0, 7);
             this.tlpOption.Controls.Add(this.btnShowCloseTicket, 1, 7);
             this.tlpOption.Controls.Add(this.btnShowVoidTicket, 0, 8);
+            this.tlpOption.Controls.Add(this.btnShowRestoreVoidedTicket, 1, 8);
             this.tlpOption.Location = new System.Drawing.Point(24, 16);
             this.tlpOption.Margin = new System.Windows.Forms.Padding(0);
             this.tlpOption.Name = "tlpOption";
@@ -633,6 +635,26 @@
             this.btnShowVoidTicket.Text = "Void / Cancel Ticket";
             this.btnShowVoidTicket.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
             this.btnShowVoidTicket.TextColor = System.Drawing.Color.FromArgb(((int)(((byte)(198)))), ((int)(((byte)(40)))), ((int)(((byte)(40)))));
+            //
+            // btnShowRestoreVoidedTicket
+            //
+            this.btnShowRestoreVoidedTicket.BackColor = System.Drawing.Color.White;
+            this.btnShowRestoreVoidedTicket.BackgroundColor = System.Drawing.Color.White;
+            this.btnShowRestoreVoidedTicket.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
+            this.btnShowRestoreVoidedTicket.BorderRadius = 6;
+            this.btnShowRestoreVoidedTicket.BorderSize = 1;
+            this.btnShowRestoreVoidedTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowRestoreVoidedTicket.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.btnShowRestoreVoidedTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
+            this.btnShowRestoreVoidedTicket.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
+            this.btnShowRestoreVoidedTicket.Location = new System.Drawing.Point(314, 422);
+            this.btnShowRestoreVoidedTicket.Margin = new System.Windows.Forms.Padding(6, 0, 0, 12);
+            this.btnShowRestoreVoidedTicket.Name = "btnShowRestoreVoidedTicket";
+            this.btnShowRestoreVoidedTicket.Size = new System.Drawing.Size(303, 44);
+            this.btnShowRestoreVoidedTicket.TabIndex = 12;
+            this.btnShowRestoreVoidedTicket.Text = "Restore Voided Ticket";
+            this.btnShowRestoreVoidedTicket.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+            this.btnShowRestoreVoidedTicket.TextColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
             //
             // pnlFinishTicket
             // 
@@ -1486,6 +1508,7 @@
         private System.Windows.Forms.Panel pnlOption;
         private CustomControl.BLabel_Rounded btnShowCloseTicket;
         private CustomControl.BLabel_Rounded btnShowVoidTicket;
+        private CustomControl.BLabel_Rounded btnShowRestoreVoidedTicket;
         private CustomControl.BLabel_Rounded btnShowPartialRefundTicket;
         private CustomControl.BLabel_Rounded btnShowAddTipForPaymentDetail;
         private CustomControl.BLabel_Rounded btnShowAddTipBySaleToken;

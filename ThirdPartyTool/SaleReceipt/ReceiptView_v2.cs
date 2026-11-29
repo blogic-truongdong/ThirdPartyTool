@@ -51,6 +51,7 @@ namespace ThirdPartyTool.SaleReceipt
             btnShowUpdateServiceCharges.Click += BtnShow_Click;
             btnShowFinishTicket.Click += BtnShow_Click;
             btnShowAddSpecialItem.Click += BtnShow_Click;
+            btnShowRestoreVoidedTicket.Click += BtnShow_Click;
 
             btnProcessCloseTicket.Click += BtnProcessCloseTicket_Click;
             btnProcessVoidTicket.Click += BtnProcessVoidTicket_Click;
@@ -106,6 +107,7 @@ namespace ThirdPartyTool.SaleReceipt
                 { btnShowFinishTicket, new ActionRule { Statuses = new[] { "OPER" }, Requirement = "OPEN tickets" } },
                 { btnShowCloseTicket, new ActionRule { Statuses = new[] { "OPER", "FIN", "RET" }, Requirement = "OPEN, FINISHED or REFUND tickets" } },
                 { btnShowVoidTicket, new ActionRule { Statuses = new[] { "OPER", "FIN" }, Requirement = "OPEN or FINISHED tickets", IsDanger = true } },
+                { btnShowRestoreVoidedTicket, new ActionRule { Statuses = new[] { "VOID" }, Requirement = "VOIDED tickets the store charged again by token" } },
             };
 
             foreach (BLabel_Rounded button in actionRules.Keys)
@@ -587,6 +589,26 @@ namespace ThirdPartyTool.SaleReceipt
                     if (BLogicMessageBox.ShowPopUpFormWithDIMBackground(addSpecialItemForReceiptForm, Helper.MainForm) == DialogResult.OK)
                     {
                         ReloadCurrentReceipt();
+                    }
+                }
+                else if (control.Name == btnShowRestoreVoidedTicket.Name)
+                {
+                    if (TransactionStatusID != "VOID")
+                    {
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Only VOIDED tickets can be restored.");
+                        informationDialogForm.ShowDialog();
+                        return;
+                    }
+
+                    RestoreVoidedTicketForm restoreForm = new RestoreVoidedTicketForm();
+                    restoreForm.VoidedSaleReceiptID = MainSaleReceiptID;
+                    restoreForm.VoidedSaleReceiptNumber = MainSaleReceiptNumber;
+                    if (BLogicMessageBox.ShowPopUpFormWithDIMBackground(restoreForm, Helper.MainForm) == DialogResult.OK)
+                    {
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Ticket #{MainSaleReceiptNumber} restored. Refresh now.");
+                        informationDialogForm.ShowDialog();
+                        txtSearch.Text = MainSaleReceiptNumber;
+                        BtnSearch_Click(sender, e);
                     }
                 }
                 else if (control.Name == btnShowFinishTicket.Name)

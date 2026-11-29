@@ -57,7 +57,8 @@ namespace ThirdPartyTool
         UpdateServiceChargeBySaleReceiptID,
         ViewShifts,
         UpdateShift,
-        AddSpecialItem
+        AddSpecialItem,
+        RestoreVoidedTicket
     }
     public partial class ProcessForm : Form
     {
@@ -167,6 +168,7 @@ namespace ThirdPartyTool
             switch (process)
             {
                 case ProcessNameEnum.PartialRefundItems:
+                case ProcessNameEnum.RestoreVoidedTicket:
                 case ProcessNameEnum.AddSpecialItem:
                 case ProcessNameEnum.CloseReceipt:
                 case ProcessNameEnum.VoidReceipt:
@@ -239,6 +241,9 @@ namespace ThirdPartyTool
                         break;
                     case ProcessNameEnum.AddSpecialItem:
                         AddSpecialItem();
+                        break;
+                    case ProcessNameEnum.RestoreVoidedTicket:
+                        RestoreVoidedTicket();
                         break;
                     case ProcessNameEnum.CancelReceipt:
                         CancelReceipt();
