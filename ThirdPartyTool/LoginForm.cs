@@ -33,6 +33,7 @@ namespace ThirdPartyTool
             btnClose.Click += BtnCancel_Click;
             dbCard.SetDatabases(PosDatabase, MerchantDatabase);
             dbCard.CheckDatabases = CheckDatabases;
+            dbCard.LoadDatabases = LoadDatabaseNames;
             dbCard.Applied += (s, e) => { PosDatabase = dbCard.PosDatabase; MerchantDatabase = dbCard.MerchantDatabase; };
             dbCard.Collapsed += (s, e) => txtUserName.Input.Focus();
             dbCard.SizeChanged += (s, e) => FitToDatabaseCard();
@@ -160,6 +161,35 @@ namespace ThirdPartyTool
             return null;
         }
 
+        /// <summary>
+        /// Names of the user databases on the local SQL Server (same servers as <see cref="CheckDatabases"/>),
+        /// for the drop-downs of the database card. Empty when the server cannot be reached.
+        /// </summary>
+        private static string[] LoadDatabaseNames()
+        {
+            foreach (string server in new[] { ".", @".\SQLEXPRESS" })
+            {
+                try
+                {
+                    using (var conn = new System.Data.SqlClient.SqlConnection($"data source={server};Initial Catalog=master;Integrated Security=SSPI;Connection Timeout=3;TrustServerCertificate=true"))
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        conn.Open();
+                        cmd.CommandText = "select name from sys.databases where database_id > 4 and state = 0 and HAS_DBACCESS(name) = 1 order by name";
+                        var names = new System.Collections.Generic.List<string>();
+                        using (var reader = cmd.ExecuteReader())
+                            while (reader.Read()) names.Add(reader.GetString(0));
+                        return names.ToArray();
+                    }
+                }
+                catch (System.Data.SqlClient.SqlException)
+                {
+                    // try the next server name
+                }
+            }
+            return new string[0];
+        }
+
         private void BtnCancel_Click(object sender, EventArgs e)
         {
             DialogResult = DialogResult.Cancel;
@@ -243,10 +273,36 @@ namespace ThirdPartyTool
         private bool hasError;
         private bool isPassword;
         private string placeholder = "";
+        private bool hasDropDown;
+        private string[] choices = new string[0];
+        private ToolStripDropDown popup;
+        private int popupClosedAt;
 
         private static readonly Color Primary = Color.FromArgb(42, 108, 228);
+        private const int ChevronWidth = 34;
+        private const int ChoiceHeight = 28;
+        private const int MaxVisibleChoices = 8;
 
         public Image Icon { get; set; }
+
+        /// <summary>Raised after the user picks a value from the drop-down.</summary>
+        public event EventHandler ChoiceSelected;
+
+        /// <summary>Shows a chevron that opens <see cref="Choices"/> under the box. The text can still be typed.</summary>
+        public bool HasDropDown
+        {
+            get { return hasDropDown; }
+            set { hasDropDown = value; PerformLayout(); Invalidate(); }
+        }
+
+        public string[] Choices
+        {
+            get { return choices; }
+            set { choices = value ?? new string[0]; }
+        }
+
+        /// <summary>Shown greyed in the drop-down when there are no choices (loading, none found).</summary>
+        public string EmptyChoicesText { get; set; } = "No databases found";
 
         public bool HasError
         {
@@ -285,6 +341,15 @@ namespace ThirdPartyTool
             Input.Enter += (s, e) => { focused = true; Invalidate(); };
             Input.Leave += (s, e) => { focused = false; Invalidate(); };
             Input.HandleCreated += (s, e) => ApplyCueBanner();
+            Input.KeyDown += (s, e) =>
+            {
+                // F4, Alt+Down or Down opens the list, like a combo box.
+                if (hasDropDown && (e.KeyCode == Keys.F4 || e.KeyCode == Keys.Down))
+                {
+                    e.SuppressKeyPress = true;
+                    ShowChoices();
+                }
+            };
             Controls.Add(Input);
 
             toggle.Text = "Show";
@@ -306,16 +371,103 @@ namespace ThirdPartyTool
             Controls.Add(toggle);
         }
 
+        private bool OverChevron(Point p) => hasDropDown && p.X >= Width - ChevronWidth;
+
         protected override void OnClick(EventArgs e)
         {
             base.OnClick(e);
             Input.Focus();
+            if (OverChevron(PointToClient(Cursor.Position))) ShowChoices();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Cursor = OverChevron(e.Location) ? Cursors.Hand : Cursors.IBeam;
+        }
+
+        /// <summary>Opens the list under the box with the current text selected; picking one fills the box.</summary>
+        public void ShowChoices()
+        {
+            // The click on the chevron that closed the list must not open it again.
+            if (popup != null || unchecked(Environment.TickCount - popupClosedAt) < 250) return;
+
+            bool empty = choices.Length == 0;
+            var list = new ListBox
+            {
+                BorderStyle = BorderStyle.None,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                ItemHeight = ChoiceHeight,
+                IntegralHeight = false,
+                Font = new Font("Roboto", 11F),
+                BackColor = Color.White,
+                Size = new Size(Width - 2, Math.Min(Math.Max(choices.Length, 1), MaxVisibleChoices) * ChoiceHeight),
+            };
+            list.Items.AddRange(empty ? new object[] { EmptyChoicesText } : choices);
+            list.DrawItem += (s, e) =>
+            {
+                if (e.Index < 0) return;
+                bool selected = !empty && (e.State & DrawItemState.Selected) != 0;
+                using (SolidBrush b = new SolidBrush(selected ? Color.FromArgb(239, 246, 255) : Color.White))
+                    e.Graphics.FillRectangle(b, e.Bounds);
+                bool current = !empty && string.Equals((string)list.Items[e.Index], Input.Text.Trim(), StringComparison.OrdinalIgnoreCase);
+                Color color = empty ? Color.FromArgb(156, 163, 175) : selected || current ? Primary : Color.FromArgb(17, 24, 39);
+                using (Font font = current ? new Font(list.Font, FontStyle.Bold) : null)
+                    TextRenderer.DrawText(e.Graphics, (string)list.Items[e.Index], font ?? list.Font,
+                        new Rectangle(e.Bounds.X + 12, e.Bounds.Y, e.Bounds.Width - 16, e.Bounds.Height), color,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            };
+
+            var host = new ToolStripControlHost(list) { Margin = Padding.Empty, Padding = Padding.Empty, AutoSize = false, Size = list.Size };
+            var dropDown = new ToolStripDropDown { Padding = new Padding(1), AutoSize = true };
+            dropDown.Items.Add(host);
+            popup = dropDown;
+
+            Action<int> choose = index =>
+            {
+                if (empty || index < 0 || index >= choices.Length) return;
+                Input.Text = choices[index];
+                dropDown.Close();
+                Input.Focus();
+                Input.SelectionStart = Input.TextLength;
+                ChoiceSelected?.Invoke(this, EventArgs.Empty);
+            };
+            list.MouseMove += (s, e) =>
+            {
+                int i = list.IndexFromPoint(e.Location);
+                if (!empty && i >= 0 && i != list.SelectedIndex) list.SelectedIndex = i;
+            };
+            list.MouseClick += (s, e) => choose(list.IndexFromPoint(e.Location));
+            list.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; choose(list.SelectedIndex); }
+                else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; dropDown.Close(); Input.Focus(); }
+            };
+            dropDown.Closed += (s, e) =>
+            {
+                popupClosedAt = Environment.TickCount;
+                popup = null;
+                Invalidate();
+                BeginInvoke((Action)dropDown.Dispose);
+            };
+
+            dropDown.Show(this, new Point(0, Height + 2));
+            Invalidate();
+            if (!empty)
+            {
+                string text = Input.Text.Trim();
+                int index = Array.FindIndex(choices, c => string.Equals(c, text, StringComparison.OrdinalIgnoreCase));
+                if (index < 0 && text.Length > 0)
+                    index = Array.FindIndex(choices, c => c.StartsWith(text, StringComparison.OrdinalIgnoreCase));
+                list.SelectedIndex = Math.Max(index, 0);
+            }
+            list.Focus();
         }
 
         protected override void OnLayout(LayoutEventArgs levent)
         {
             base.OnLayout(levent);
-            int right = isPassword ? toggle.Width + 14 : 14;
+            int right = isPassword ? toggle.Width + 14 : hasDropDown ? ChevronWidth + 4 : 14;
             int left = Icon != null ? 46 : 14;
             Input.Location = new Point(left, (Height - Input.Height) / 2);
             Input.Width = Math.Max(20, Width - left - right);
@@ -351,6 +503,17 @@ namespace ThirdPartyTool
                 Color tint = hasError ? Color.FromArgb(220, 38, 38) : focused ? Primary : Color.FromArgb(107, 114, 128);
                 LoginPaint.DrawTinted(g, Icon, new Rectangle(14, (Height - 20) / 2, 20, 20), tint);
             }
+
+            if (hasDropDown)
+            {
+                // A chevron pointing down (up while the list is open), with a thin divider before it.
+                int cx = Width - ChevronWidth / 2 - 2, cy = Height / 2;
+                using (Pen divider = new Pen(Color.FromArgb(229, 231, 235)))
+                    g.DrawLine(divider, Width - ChevronWidth, 8, Width - ChevronWidth, Height - 9);
+                int dy = popup != null ? -1 : 1;
+                using (Pen p = new Pen(popup != null || focused ? Primary : Color.FromArgb(107, 114, 128), 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    g.DrawLines(p, new[] { new Point(cx - 5, cy - 2 * dy), new Point(cx, cy + 3 * dy), new Point(cx + 5, cy - 2 * dy) });
+            }
         }
     }
 
@@ -370,6 +533,12 @@ namespace ThirdPartyTool
 
         /// <summary>Returns why the names cannot be used, or null when they are fine.</summary>
         public Func<string, string, string> CheckDatabases;
+
+        /// <summary>Lists the databases on the server for the drop-downs. Runs off the UI thread.</summary>
+        public Func<string[]> LoadDatabases;
+
+        private string[] allDatabases = new string[0];
+        private int loadVersion;
 
         public string PosDatabase { get; private set; } = DefaultPos;
         public string MerchantDatabase { get; private set; } = DefaultMerchant;
@@ -423,6 +592,7 @@ namespace ThirdPartyTool
             }
             fldPos.Placeholder = DefaultPos;
             fldMerchant.Placeholder = DefaultMerchant;
+            fldPos.ChoiceSelected += (s, e) => PairMerchant();
 
             lnkDefault.Text = "Use default";
             lnkDefault.AutoSize = true;
@@ -481,6 +651,53 @@ namespace ThirdPartyTool
             ShowState();
             fldPos.Input.Focus();
             fldPos.Input.SelectAll();
+            StartLoadingDatabases();
+        }
+
+        /// <summary>Fills the drop-downs from the server in the background; the boxes stay usable meanwhile.</summary>
+        private void StartLoadingDatabases()
+        {
+            Func<string[]> load = LoadDatabases;
+            if (load == null) return;
+            int version = ++loadVersion;
+            fldPos.HasDropDown = fldMerchant.HasDropDown = true;
+            if (allDatabases.Length == 0)
+                fldPos.EmptyChoicesText = fldMerchant.EmptyChoicesText = "Loading databases…";
+
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                string[] names;
+                try { names = load() ?? new string[0]; }
+                catch (Exception) { names = new string[0]; }
+                try
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                        BeginInvoke((Action)(() => ShowDatabases(version, names)));
+                }
+                catch (InvalidOperationException) { /* the login window closed meanwhile */ }
+            });
+        }
+
+        /// <summary>POS box lists the names without "Merchant", the Merchant box the ones with it (all, if a side is empty).</summary>
+        private void ShowDatabases(int version, string[] names)
+        {
+            if (version != loadVersion) return;
+            allDatabases = names;
+            Func<string, bool> isMerchant = n => n.IndexOf("merchant", StringComparison.OrdinalIgnoreCase) >= 0;
+            string[] pos = Array.FindAll(names, n => !isMerchant(n));
+            string[] merchant = Array.FindAll(names, n => isMerchant(n));
+            fldPos.Choices = pos.Length > 0 ? pos : names;
+            fldMerchant.Choices = merchant.Length > 0 ? merchant : names;
+            fldPos.EmptyChoicesText = fldMerchant.EmptyChoicesText = "No databases found on this SQL Server";
+        }
+
+        /// <summary>Picking POS "X" fills Merchant with "Merchant_X" when that database exists.</summary>
+        private void PairMerchant()
+        {
+            string pos = fldPos.Input.Text.Trim();
+            string pair = pos == DefaultPos ? DefaultMerchant : "Merchant_" + pos;
+            string match = Array.Find(allDatabases, n => string.Equals(n, pair, StringComparison.OrdinalIgnoreCase));
+            if (match != null) fldMerchant.Input.Text = match;
         }
 
         public void Collapse()
