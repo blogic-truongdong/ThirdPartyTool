@@ -3,10 +3,13 @@ using BLogicSystems.XPos.Utilites;
 using Dapper;
 using DevExpress.XtraReports.UI;
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Data.SqlClient;
+using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
+using ThirdPartyTool.CustomControl;
 using ThirdPartyTool.Dialog;
 
 namespace ThirdPartyTool.SaleReceipt
@@ -25,6 +28,7 @@ namespace ThirdPartyTool.SaleReceipt
         public ReceiptView_v2()
         {
             InitializeComponent();
+            InitReceiptPreview();
 
             txtSearch.KeyUp += TxtSearch_KeyUp;
             btnSearch.Click += BtnSearch_Click;
@@ -47,12 +51,163 @@ namespace ThirdPartyTool.SaleReceipt
             btnShowUpdateServiceCharges.Click += BtnShow_Click;
             btnShowFinishTicket.Click += BtnShow_Click;
             btnShowAddSpecialItem.Click += BtnShow_Click;
+            btnShowRestoreVoidedTicket.Click += BtnShow_Click;
 
             btnProcessCloseTicket.Click += BtnProcessCloseTicket_Click;
             btnProcessVoidTicket.Click += BtnProcessVoidTicket_Click;
             btnProcessCancelTicket.Click += BtnProcessCancelTicket_Click;
             btnProcessAddTipBySaleToken.Click += BtnProcessAddTipBySaleToken_Click;
+
+            InitActionButtons();
+            UpdateTicketHeader(null);
+
+            pnlOption.Resize += (s, e) => LayoutActionPanel();
+            LayoutActionPanel();
         }
+
+        private const int ActionPanelMaxWidth = 640;
+
+        /// <summary>Stretch the action grid with the panel, capped so buttons don't get overly wide.</summary>
+        private void LayoutActionPanel()
+        {
+            int available = pnlOption.ClientSize.Width - tlpOption.Left - 24;
+            tlpOption.Width = Math.Max(360, Math.Min(ActionPanelMaxWidth, available));
+        }
+
+        #region Ticket header & action availability
+
+        private static readonly Color ActionText = Color.FromArgb(33, 33, 33);
+        private static readonly Color ActionBorder = Color.FromArgb(208, 211, 217);
+        private static readonly Color ActionHover = Color.FromArgb(243, 246, 252);
+        private static readonly Color DangerText = Color.FromArgb(198, 40, 40);
+        private static readonly Color DangerBorder = Color.FromArgb(239, 154, 154);
+        private static readonly Color DangerHover = Color.FromArgb(255, 244, 244);
+        private static readonly Color MutedText = Color.FromArgb(176, 176, 176);
+        private static readonly Color MutedBorder = Color.FromArgb(230, 230, 230);
+
+        private class ActionRule
+        {
+            public string[] Statuses;
+            public string Requirement;
+            public bool IsDanger;
+        }
+
+        // Mirrors the status checks in BtnShow_Click; only used for visual hints.
+        private Dictionary<BLabel_Rounded, ActionRule> actionRules;
+
+        private void InitActionButtons()
+        {
+            actionRules = new Dictionary<BLabel_Rounded, ActionRule>
+            {
+                { btnShowAddTipForPaymentDetail, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets" } },
+                { btnShowAddTipBySaleToken, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets" } },
+                { btnShowUpdateServiceCharges, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets with a single payment" } },
+                { btnShowPartialRefundTicket, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets" } },
+                { btnShowAddSpecialItem, new ActionRule { Statuses = new[] { "FIN", "VOID" }, Requirement = "FINISHED or VOIDED tickets" } },
+                { btnShowFinishTicket, new ActionRule { Statuses = new[] { "OPER" }, Requirement = "OPEN tickets" } },
+                { btnShowCloseTicket, new ActionRule { Statuses = new[] { "OPER", "FIN", "RET" }, Requirement = "OPEN, FINISHED or REFUND tickets" } },
+                { btnShowVoidTicket, new ActionRule { Statuses = new[] { "OPER", "FIN" }, Requirement = "OPEN or FINISHED tickets", IsDanger = true } },
+                { btnShowRestoreVoidedTicket, new ActionRule { Statuses = new[] { "VOID" }, Requirement = "VOIDED tickets the store charged again by token" } },
+            };
+
+            foreach (BLabel_Rounded button in actionRules.Keys)
+            {
+                button.MouseEnter += ActionButton_MouseEnter;
+                button.MouseLeave += ActionButton_MouseLeave;
+            }
+        }
+
+        private bool IsActionAvailable(BLabel_Rounded button)
+        {
+            ActionRule rule;
+            if (string.IsNullOrWhiteSpace(MainSaleReceiptID) || !actionRules.TryGetValue(button, out rule))
+                return false;
+            return rule.Statuses.Contains(TransactionStatusID);
+        }
+
+        private void ApplyActionStates()
+        {
+            bool hasTicket = !string.IsNullOrWhiteSpace(MainSaleReceiptID);
+            foreach (KeyValuePair<BLabel_Rounded, ActionRule> pair in actionRules)
+            {
+                BLabel_Rounded button = pair.Key;
+                ActionRule rule = pair.Value;
+                bool available = IsActionAvailable(button);
+
+                button.BackColor = Color.White;
+                button.ForeColor = available ? (rule.IsDanger ? DangerText : ActionText) : MutedText;
+                button.BorderColor = available ? (rule.IsDanger ? DangerBorder : ActionBorder) : MutedBorder;
+
+                string tip = "Available for " + rule.Requirement + ".";
+                if (!hasTicket)
+                    tip = "Search a ticket first. " + tip;
+                else if (!available)
+                    tip = "Not available for this ticket. " + tip;
+                toolTipActions.SetToolTip(button, tip);
+            }
+        }
+
+        private void ActionButton_MouseEnter(object sender, EventArgs e)
+        {
+            BLabel_Rounded button = sender as BLabel_Rounded;
+            if (button == null || !IsActionAvailable(button))
+                return;
+            button.BackColor = actionRules[button].IsDanger ? DangerHover : ActionHover;
+        }
+
+        private void ActionButton_MouseLeave(object sender, EventArgs e)
+        {
+            BLabel_Rounded button = sender as BLabel_Rounded;
+            if (button != null)
+                button.BackColor = Color.White;
+        }
+
+        /// <summary>Refreshes the ticket summary on the right panel. Pass the SaleReceipts row when available.</summary>
+        private void UpdateTicketHeader(DataRow saleReceipt)
+        {
+            if (string.IsNullOrWhiteSpace(MainSaleReceiptID))
+            {
+                lblTicketNumber.Text = "No ticket selected";
+                lblTicketStatus.Visible = false;
+                lblTicketMeta.Text = "Search a ticket number on the left to see the available actions.";
+                ApplyActionStates();
+                return;
+            }
+
+            lblTicketNumber.Text = "Ticket #" + MainSaleReceiptNumber;
+
+            string statusText;
+            Color back, fore;
+            switch (TransactionStatusID)
+            {
+                case "OPER": statusText = "OPEN"; back = Color.FromArgb(227, 242, 253); fore = Color.FromArgb(21, 101, 192); break;
+                case "FIN": statusText = "FINISHED"; back = Color.FromArgb(232, 245, 233); fore = Color.FromArgb(46, 125, 50); break;
+                case "VOID": statusText = "VOIDED"; back = Color.FromArgb(255, 235, 238); fore = Color.FromArgb(198, 40, 40); break;
+                case "RET": statusText = "REFUND"; back = Color.FromArgb(255, 243, 224); fore = Color.FromArgb(230, 81, 0); break;
+                default: statusText = string.IsNullOrWhiteSpace(TransactionStatusID) ? "UNKNOWN" : TransactionStatusID; back = Color.FromArgb(238, 238, 238); fore = Color.FromArgb(97, 97, 97); break;
+            }
+            lblTicketStatus.Text = statusText;
+            lblTicketStatus.BackColor = back;
+            lblTicketStatus.BorderColor = back;
+            lblTicketStatus.ForeColor = fore;
+            lblTicketStatus.Width = TextRenderer.MeasureText(statusText, lblTicketStatus.Font).Width + 24;
+            lblTicketStatus.Visible = true;
+
+            if (saleReceipt != null)
+            {
+                List<string> parts = new List<string>();
+                if (saleReceipt.Table.Columns.Contains("DateCreated") && saleReceipt["DateCreated"] is DateTime)
+                    parts.Add(((DateTime)saleReceipt["DateCreated"]).ToString("M/d/yyyy h:mm tt"));
+                string workstation = saleReceipt.Table.Columns.Contains("WorkstationName") ? Utility.GetStringFromRow("WorkstationName", saleReceipt) : string.Empty;
+                if (!string.IsNullOrWhiteSpace(workstation))
+                    parts.Add(workstation);
+                lblTicketMeta.Text = string.Join("  ·  ", parts);
+            }
+
+            ApplyActionStates();
+        }
+
+        #endregion
 
         private async void BtnScanCreditCardTransaction_Click(object sender, EventArgs e)
         {
@@ -184,6 +339,8 @@ namespace ThirdPartyTool.SaleReceipt
             {
                 TokenSaleReceiptID = string.Empty;
                 TokenSaleReceiptNumber = string.Empty;
+                TokenTotalAmount = 0;
+                UpdateTokenSummary();
 
                 PrintControl_TokenReceipt.PrintingSystem?.Dispose();
                 PrintControl_TokenReceipt.PrintingSystem = new DevExpress.XtraPrinting.PrintingSystem();
@@ -199,6 +356,22 @@ namespace ThirdPartyTool.SaleReceipt
                 InformationDialogForm errorDialog = new InformationDialogForm("Add Tip Fail. Please contact TruongDS");
                 errorDialog.ShowDialog();
             }
+        }
+
+        /// <summary>Shows which token ticket is loaded, the tip it adds, and the target ticket.</summary>
+        private void UpdateTokenSummary()
+        {
+            bool hasToken = !string.IsNullOrWhiteSpace(TokenSaleReceiptNumber);
+            lblTokenNumber.Text = hasToken ? "#" + TokenSaleReceiptNumber : "Not selected";
+            lblTokenNumber.ForeColor = hasToken ? System.Drawing.Color.FromArgb(33, 33, 33) : System.Drawing.Color.FromArgb(158, 158, 158);
+            lblTokenAmount.Text = Utility.ConvertDecimalToMoneyString(hasToken ? TokenTotalAmount : 0);
+            lblTokenTarget.Text = string.IsNullOrWhiteSpace(MainSaleReceiptNumber) ? "" : $"Adds to ticket #{MainSaleReceiptNumber}";
+
+            System.Drawing.Color back = hasToken ? System.Drawing.Color.FromArgb(42, 108, 228) : System.Drawing.Color.FromArgb(229, 231, 235);
+            btnProcessAddTipBySaleToken.BackColor = btnProcessAddTipBySaleToken.BackgroundColor = btnProcessAddTipBySaleToken.BorderColor = back;
+            btnProcessAddTipBySaleToken.ForeColor = btnProcessAddTipBySaleToken.TextColor = hasToken ? System.Drawing.Color.White : System.Drawing.Color.FromArgb(156, 163, 175);
+            btnProcessAddTipBySaleToken.Cursor = hasToken ? Cursors.Hand : Cursors.Default;
+            btnProcessAddTipBySaleToken.Invalidate();
         }
 
         private void TxtSearchTokenReceipt_KeyUp(object sender, KeyEventArgs e)
@@ -242,6 +415,7 @@ namespace ThirdPartyTool.SaleReceipt
                     TokenSaleReceiptID = string.Empty;
                     TokenSaleReceiptNumber = string.Empty;
                     TokenTotalAmount = 0;
+                    UpdateTokenSummary();
 
                     PrintControl_TokenReceipt.PrintingSystem?.Dispose();
                     PrintControl_TokenReceipt.PrintingSystem = new DevExpress.XtraPrinting.PrintingSystem();
@@ -253,6 +427,7 @@ namespace ThirdPartyTool.SaleReceipt
                 TokenSaleReceiptID = processForm.SaleReceiptID;
                 TokenSaleReceiptNumber = processForm.SaleReceiptNumber;
                 TokenTotalAmount = processForm.GetReceiptTemplateByTicketNumber_TotalAmount;
+                UpdateTokenSummary();
                 xReport.PrintingSystem.SetCommandVisibility(DevExpress.XtraPrinting.PrintingSystemCommand.DocumentMap, DevExpress.XtraPrinting.CommandVisibility.All);
                 xReport.PrintingSystem.ShowMarginsWarning = false;
                 PrintControl_TokenReceipt.PrintingSystem = xReport.PrintingSystem;
@@ -273,7 +448,7 @@ namespace ThirdPartyTool.SaleReceipt
             {
                 if (TransactionStatusID != "OPER")
                 {
-                    InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể CANCEL những ticket đang ở trạng thái OPER.");
+                    InformationDialogForm informationDialogForm = new InformationDialogForm($"Only OPEN tickets can be canceled.");
                     informationDialogForm.ShowDialog();
                     return;
                 }
@@ -310,7 +485,7 @@ namespace ThirdPartyTool.SaleReceipt
             {
                 if (TransactionStatusID != "FIN")
                 {
-                    InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể VOID những ticket đang ở trạng thái FINISH.");
+                    InformationDialogForm informationDialogForm = new InformationDialogForm($"Only FINISHED tickets can be voided.");
                     informationDialogForm.ShowDialog();
                     return;
                 }
@@ -366,10 +541,12 @@ namespace ThirdPartyTool.SaleReceipt
 
                     MainSaleReceiptID = string.Empty;
                     MainSaleReceiptNumber = string.Empty;
+                    UpdateTicketHeader(null);
 
                     PrintControl_Receipt.PrintingSystem?.Dispose();
                     PrintControl_Receipt.PrintingSystem = new DevExpress.XtraPrinting.PrintingSystem();
                     PrintControl_Receipt.Refresh();
+                    SetPreviewEmpty(true);
 
                     BtnBackCloseTicket_Click(null, null);
                 }
@@ -401,23 +578,44 @@ namespace ThirdPartyTool.SaleReceipt
                 {
                     if (TransactionStatusID != "FIN" && TransactionStatusID != "VOID")
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể Add Special Item cho những ticket đang ở trạng thái FINISH or VOID");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Special items can only be added to FINISHED or VOIDED tickets.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
 
                     AddSpecialItemForReceiptForm addSpecialItemForReceiptForm = new AddSpecialItemForReceiptForm();
                     addSpecialItemForReceiptForm.SaleReceiptID = MainSaleReceiptID;
+                    addSpecialItemForReceiptForm.SaleReceiptNumber = MainSaleReceiptNumber;
                     if (BLogicMessageBox.ShowPopUpFormWithDIMBackground(addSpecialItemForReceiptForm, Helper.MainForm) == DialogResult.OK)
                     {
                         ReloadCurrentReceipt();
+                    }
+                }
+                else if (control.Name == btnShowRestoreVoidedTicket.Name)
+                {
+                    if (TransactionStatusID != "VOID")
+                    {
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Only VOIDED tickets can be restored.");
+                        informationDialogForm.ShowDialog();
+                        return;
+                    }
+
+                    RestoreVoidedTicketForm restoreForm = new RestoreVoidedTicketForm();
+                    restoreForm.VoidedSaleReceiptID = MainSaleReceiptID;
+                    restoreForm.VoidedSaleReceiptNumber = MainSaleReceiptNumber;
+                    if (BLogicMessageBox.ShowPopUpFormWithDIMBackground(restoreForm, Helper.MainForm) == DialogResult.OK)
+                    {
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Ticket #{MainSaleReceiptNumber} restored. Refresh now.");
+                        informationDialogForm.ShowDialog();
+                        txtSearch.Text = MainSaleReceiptNumber;
+                        BtnSearch_Click(sender, e);
                     }
                 }
                 else if (control.Name == btnShowFinishTicket.Name)
                 {
                     if (TransactionStatusID != "OPER")
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể Finish những ticket đang ở trạng thái OPEN.");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Only OPEN tickets can be finished.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
@@ -435,7 +633,7 @@ namespace ThirdPartyTool.SaleReceipt
                 {
                     if (TransactionStatusID != "FIN" && TransactionStatusID != "OPER")
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể VOID / CANCEL những ticket đang ở trạng thái FINISH hoặc OPEN.");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Only FINISHED or OPEN tickets can be voided or canceled.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
@@ -446,13 +644,14 @@ namespace ThirdPartyTool.SaleReceipt
                 {
                     if (TransactionStatusID != "FIN")
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể Refund những ticket đang ở trạng thái FINISH.");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Only FINISHED tickets can be refunded.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
 
                     PartialRefundItemForm partialRefundItemForm = new PartialRefundItemForm();
                     partialRefundItemForm.MainSaleReceiptID = MainSaleReceiptID;
+                    partialRefundItemForm.MainSaleReceiptNumber = MainSaleReceiptNumber;
                     if (BLogicMessageBox.ShowPopUpFormWithDIMBackground(partialRefundItemForm, Helper.MainForm) == DialogResult.OK)
                         ReloadCurrentReceipt();
                 }
@@ -460,18 +659,19 @@ namespace ThirdPartyTool.SaleReceipt
                 {
                     if (TransactionStatusID != "FIN")
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể Add Tip cho những ticket đang ở trạng thái FINISH.");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Tips can only be added to FINISHED tickets.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
 
+                    UpdateTokenSummary();
                     pnlAddTipBySaleToken.BringToFront();
                 }
                 else if (control.Name == btnShowAddTipForPaymentDetail.Name)
                 {
                     if (TransactionStatusID != "FIN")
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể Add Tip cho những ticket đang ở trạng thái FINISH.");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Tips can only be added to FINISHED tickets.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
@@ -482,7 +682,7 @@ namespace ThirdPartyTool.SaleReceipt
                 {
                     if (TransactionStatusID != "FIN")
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể Update Service Charges cho những ticket đang ở trạng thái FINISH.");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Service charges can only be updated on FINISHED tickets.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
@@ -504,7 +704,7 @@ namespace ThirdPartyTool.SaleReceipt
 
                     if (dtSaleReceiptPaymentDetails?.Rows.Count != 1)
                     {
-                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Chỉ có thể Update Service Charges cho những ticket thanh toán 1 lần duy nhất. Ko support multi payment.");
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Service charges can only be updated on tickets paid with a single payment. Split payments are not supported.");
                         informationDialogForm.ShowDialog();
                         return;
                     }
@@ -634,36 +834,7 @@ namespace ThirdPartyTool.SaleReceipt
                             Utility.GetDecimalFromRow("CoinDiscountAmount", item));
 
                     int paymentMethodID = Utility.GetIntFromRow("PaymentMethodID", item);
-                    if (paymentMethodID == 1 || paymentMethodID >= 3 || paymentMethodID < -3)
-                    {
-                        paymentDetailView.lblCard.Visible = false;
-                        paymentDetailView.lblCardValue.Visible = false;
-                        paymentDetailView.lblTotal.Visible = false;
-                        paymentDetailView.lblTotalValue.Visible = false;
-                        paymentDetailView.lblCardType.Visible = false;
-                        paymentDetailView.lblEntryMode.Visible = false;
-                        paymentDetailView.lblApproval.Visible = false;
-                        paymentDetailView.lblApprovalValue.Visible = false;
-                        paymentDetailView.lblBatch.Visible = false;
-                        paymentDetailView.lblBatchValue.Visible = false;
-                        paymentDetailView.lblTerminal.Visible = false;
-                        paymentDetailView.lblTerminalValue.Visible = false;
-                    }
-                    else
-                    {
-                        paymentDetailView.lblCard.Visible = true;
-                        paymentDetailView.lblCardValue.Visible = true;
-                        paymentDetailView.lblTotal.Visible = true;
-                        paymentDetailView.lblTotalValue.Visible = true;
-                        paymentDetailView.lblCardType.Visible = true;
-                        paymentDetailView.lblEntryMode.Visible = true;
-                        paymentDetailView.lblApproval.Visible = true;
-                        paymentDetailView.lblApprovalValue.Visible = true;
-                        paymentDetailView.lblBatch.Visible = true;
-                        paymentDetailView.lblBatchValue.Visible = true;
-                        paymentDetailView.lblTerminal.Visible = true;
-                        paymentDetailView.lblTerminalValue.Visible = true;
-                    }
+                    bool isCardPayment = !(paymentMethodID == 1 || paymentMethodID >= 3 || paymentMethodID < -3);
                     paymentDetailView.lblTotalValue.Text = paymentDetailView.lblPaymentValue.Text;
 
                     DataRow[] drs = dtTransactionDetail.Select($"ID = '{item["CreditCardTransactionID"]}'", "");
@@ -672,8 +843,10 @@ namespace ThirdPartyTool.SaleReceipt
                         paymentDetailView.lblEntryMode.Text = Utility.GetStringFromRow("CCEntry", drs[0]);
                         paymentDetailView.lblBatchValue.Text = Utility.GetStringFromRow("BatchID", drs[0]);
                     }
+                    paymentDetailView.ShowCardDetails(isCardPayment);
                     paymentDetailView.btnUpdate.Click += BtnUpdateTip_Click;
                     pnlPaymentDetails.Controls.Add(paymentDetailView);
+                    paymentDetailView.BringToFront();
                 }
             }
             catch (Exception ex)
@@ -688,7 +861,10 @@ namespace ThirdPartyTool.SaleReceipt
         {
             try
             {
-                PaymentDetailView paymentDetailView = (sender as Control).Parent.Parent.Parent as PaymentDetailView;
+                Control owner = sender as Control;
+                while (owner != null && !(owner is PaymentDetailView))
+                    owner = owner.Parent;
+                PaymentDetailView paymentDetailView = owner as PaymentDetailView;
                 if (paymentDetailView != null)
                 {
                     ConfirmDialogForm confirmFirmDialog = new ConfirmDialogForm(Const.ConfirmTitle, $"Are you sure you want to update ${paymentDetailView.txtGratuity.Value:N2} for this payment detail?");
@@ -752,6 +928,7 @@ namespace ThirdPartyTool.SaleReceipt
                 PrintControl_Receipt.PrintingSystem = xReport.PrintingSystem;
                 xReport.CreateDocument();
                 PrintControl_Receipt.ExecCommand(DevExpress.XtraPrinting.PrintingSystemCommand.ZoomToPageWidth);
+                SetPreviewEmpty(false);
 
                 DataTable dtSaleReceipt = new DataTable("SaleReceipt");
 
@@ -774,6 +951,7 @@ namespace ThirdPartyTool.SaleReceipt
                     MainSaleReceiptID = Utility.GetStringFromRow("SaleReceiptID", dtSaleReceipt.Rows[0]);
                     TransactionStatusID = Utility.GetStringFromRow("TransactionStatusID", dtSaleReceipt.Rows[0]);
                     MainSaleReceiptNumber = Utility.GetStringFromRow("SaleReceiptNumber", dtSaleReceipt.Rows[0]);
+                    UpdateTicketHeader(dtSaleReceipt.Rows[0]);
                 }
 
             }
@@ -794,6 +972,8 @@ namespace ThirdPartyTool.SaleReceipt
                 PrintControl_Receipt.PrintingSystem?.Dispose();
                 PrintControl_Receipt.PrintingSystem = new DevExpress.XtraPrinting.PrintingSystem();
                 PrintControl_Receipt.Refresh();
+                SetPreviewEmpty(true);
+                UpdateTicketHeader(null);
             }
             catch (Exception ex)
             {

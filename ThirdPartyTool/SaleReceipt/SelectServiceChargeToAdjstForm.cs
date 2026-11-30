@@ -63,14 +63,78 @@ namespace ThirdPartyTool.SaleReceipt
             btnClose.Click += BtnClose_Click;
 
             this.Load += SelectServiceChargeToAdjstForm_Load;
+
+            InitCardStyle();
+        }
+
+        /// <summary>Hint under the title, and a blue border on the card under the mouse so it reads as clickable.</summary>
+        private void InitCardStyle()
+        {
+            Label hint = new Label
+            {
+                AutoSize = true,
+                BackColor = System.Drawing.Color.White,
+                Font = new System.Drawing.Font("Roboto", 9.75F),
+                ForeColor = System.Drawing.Color.FromArgb(117, 117, 117),
+                Location = new System.Drawing.Point(20, 42),
+                Text = "Click a charge to change its amount.",
+            };
+            pnlContainer.Controls.Add(hint);
+            hint.BringToFront();
+            btnClose.BringToFront();
+
+            foreach (CustomControl.BPanel_Rounded card in new[] { pnlServiceCharge, pnlPartyGratuity, pnlAutoServiceCharge, pnlAreaGratuity })
+            {
+                CustomControl.BPanel_Rounded target = card;
+                EventHandler enter = (s, e) => SetCardHover(target, true);
+                EventHandler leave = (s, e) =>
+                {
+                    // Leaving into a child label still counts as inside the card.
+                    if (!target.ClientRectangle.Contains(target.PointToClient(Cursor.Position)))
+                        SetCardHover(target, false);
+                };
+                target.MouseEnter += enter;
+                target.MouseLeave += leave;
+                foreach (Control child in target.Controls)
+                {
+                    child.Cursor = Cursors.Hand;
+                    child.MouseEnter += enter;
+                    child.MouseLeave += leave;
+                }
+            }
+        }
+
+        private static void SetCardHover(CustomControl.BPanel_Rounded card, bool hover)
+        {
+            card.BorderColor = hover ? System.Drawing.Color.FromArgb(42, 108, 228) : System.Drawing.Color.FromArgb(224, 224, 224);
+            card.Invalidate();
         }
 
         private void BackgroundWorker_RunWorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
         {
-
+            if (string.IsNullOrWhiteSpace(saveError))
+                return;
+            IsChangedServiceCharges = false;
+            BLogicMessageBox.ShowPopUpFormWithDIMBackground(new Dialog.ErrorDialogForm(saveError), this);
         }
 
+        /// <summary>Why the last change was not saved (null when it was).</summary>
+        private string saveError;
+
         private void BackgroundWorker_DoWork(object sender, DoWorkEventArgs e)
+        {
+            // All statements of this change in one transaction (and one audit row): saved together or not at all.
+            saveError = null;
+            using (SqlUnit unit = SqlUnit.Begin("Update service charges", SaleReceiptID))
+            {
+                BackgroundWorker_DoWorkCore(sender, e);
+                if (!unit.Complete())
+                    saveError = SqlSafety.IsBusy(unit.Error) ? SqlSafety.BusyMessage
+                        : "Updating the service charge failed, nothing was changed." + (unit.Error == null ? "" : Environment.NewLine + unit.Error.Message);
+            }
+        }
+
+        private void BackgroundWorker_DoWorkCore(object sender, DoWorkEventArgs e)
         {
             try
             {
@@ -468,18 +532,22 @@ namespace ThirdPartyTool.SaleReceipt
                 switch (serviceChargeType)
                 {
                     case ServiceChargeType.ManualServiceFee:
+                        enterServiceChargeForm.ChargeName = titleServiceCharge.Text;
                         enterServiceChargeForm.txtAmount.Value = Utility.ConvertMoneyStringToDecimal(amountServiceChargeValue.Text);
                         enterServiceChargeForm.txtTax.Value = Utility.ConvertMoneyStringToDecimal(taxServiceChargeValue.Text);
                         break;
                     case ServiceChargeType.AreaServiceFee:
+                        enterServiceChargeForm.ChargeName = titleAreaGratuity.Text;
                         enterServiceChargeForm.txtAmount.Value = Utility.ConvertMoneyStringToDecimal(amountAreaGratuityValue.Text);
                         enterServiceChargeForm.txtTax.Value = Utility.ConvertMoneyStringToDecimal(taxAreaGratuityValue.Text);
                         break;
                     case ServiceChargeType.PartyServiceFee:
+                        enterServiceChargeForm.ChargeName = titlePartyGratuity.Text;
                         enterServiceChargeForm.txtAmount.Value = Utility.ConvertMoneyStringToDecimal(amountPartyGratuityValue.Text);
                         enterServiceChargeForm.txtTax.Value = Utility.ConvertMoneyStringToDecimal(taxPartyGratuityValue.Text);
                         break;
                     case ServiceChargeType.AutoServiceFee:
+                        enterServiceChargeForm.ChargeName = titleAutoServiceCharge.Text;
                         enterServiceChargeForm.txtAmount.Value = Utility.ConvertMoneyStringToDecimal(amountAutoServiceChargeValue.Text);
                         enterServiceChargeForm.txtTax.Value = Utility.ConvertMoneyStringToDecimal(taxAutoServiceChargeValue.Text);
                         break;

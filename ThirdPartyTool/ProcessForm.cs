@@ -56,7 +56,9 @@ namespace ThirdPartyTool
         PartialRefundItems,
         UpdateServiceChargeBySaleReceiptID,
         ViewShifts,
-        UpdateShift
+        UpdateShift,
+        AddSpecialItem,
+        RestoreVoidedTicket
     }
     public partial class ProcessForm : Form
     {
@@ -97,6 +99,9 @@ namespace ThirdPartyTool
         public string BatchID = string.Empty;
 
         public RequestModel requestModel = new RequestModel();
+
+        /// <summary>Transaction of the Dapper-based action in progress (Update service charges); every Dapper call joins it.</summary>
+        private SqlTransaction dapperTx;
 
         public ProcessForm()
         {
@@ -157,8 +162,33 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>Actions that run as one transaction and write their own complete audit row.</summary>
+        private static bool WritesOwnAudit(ProcessNameEnum process)
+        {
+            switch (process)
+            {
+                case ProcessNameEnum.PartialRefundItems:
+                case ProcessNameEnum.RestoreVoidedTicket:
+                case ProcessNameEnum.AddSpecialItem:
+                case ProcessNameEnum.CloseReceipt:
+                case ProcessNameEnum.VoidReceipt:
+                case ProcessNameEnum.CancelReceipt:
+                case ProcessNameEnum.AddTipForPaymentDetail:
+                case ProcessNameEnum.AddTipByTokenReceipt:
+                case ProcessNameEnum.UpdateServiceChargeBySaleReceiptID:
+                case ProcessNameEnum.UpdateShift:
+                case ProcessNameEnum.ProcessSyncRoleForEmployee:
+                case ProcessNameEnum.ReSyncItemType:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         private async Task StartProcess()
         {
+            IDisposable auditGroup = WritesOwnAudit(CurrentProcessName) ? null
+                : AuditLog.Group(AuditLog.ActionName(CurrentProcessName.ToString()), AuditSaleReceiptID(), SaleReceiptNumber);
             try
             {
                 switch (CurrentProcessName)
@@ -180,6 +210,7 @@ namespace ThirdPartyTool
             }
             finally
             {
+                auditGroup?.Dispose();
                 CloseForm();
             }
         }
@@ -194,6 +225,10 @@ namespace ThirdPartyTool
 
         private async void BackgroundWorker_DoWork(object sender, DoWorkEventArgs e)
         {
+            // Older functions: all statements of this action become one audit row. Refund items, Add special item and
+            // Close ticket write their own complete row inside their transaction, so they are left out.
+            bool ownAudit = WritesOwnAudit(CurrentProcessName);
+            IDisposable auditGroup = ownAudit ? null : AuditLog.Group(AuditLog.ActionName(CurrentProcessName.ToString()), AuditSaleReceiptID(), SaleReceiptNumber);
             try
             {
 
@@ -203,6 +238,12 @@ namespace ThirdPartyTool
                 {
                     case ProcessNameEnum.PartialRefundItems:
                         PartialRefundItems();
+                        break;
+                    case ProcessNameEnum.AddSpecialItem:
+                        AddSpecialItem();
+                        break;
+                    case ProcessNameEnum.RestoreVoidedTicket:
+                        RestoreVoidedTicket();
                         break;
                     case ProcessNameEnum.CancelReceipt:
                         CancelReceipt();
@@ -265,6 +306,10 @@ namespace ThirdPartyTool
                 // log exception
                 BLogicLogger.Exception("BackgroundWorker_DoWork", ex, new System.Collections.Generic.List<object>() { CurrentProcessName });
             }
+            finally
+            {
+                auditGroup?.Dispose();
+            }
         }
 
         private void BackgroundWorker_RunWorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
@@ -303,127 +348,118 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>Sync employee role: TimeClock rates and PaymentRoleDetails of the date range, one execute in one transaction.</summary>
         public void ProcessSyncRoleForEmployee()
         {
-            try
+            RunTicketTransaction(AuditLog.ActionName("ProcessSyncRoleForEmployee"), (sqlCommand, merchantDb) =>
             {
-                DataTable dtEmployee = new DataTable("Employees");
-                DataTable dtRoles = new DataTable("Roles");
+                int employeeID = EmployeeView_EmployeeID;
+                int roleID = EmployeeView_RolesID;
+                DateTime startDate = EmployeeView_StartDate;
+                DateTime endDate = EmployeeView_EndDate;
 
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+                DataTable dtEmployee = Query(sqlCommand, $"Select * from Employees where EmployeeID = '{employeeID}'");
+                DataTable dtRoles = Query(sqlCommand, $"Select * from Roles where RolesID = '{roleID}'");
+                if (dtEmployee.Rows.Count == 0 || dtRoles.Rows.Count == 0)
                 {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
+                    ErrorMessage = "Employee or role not found.";
+                    return null;
+                }
 
-                    int employeeID = EmployeeView_EmployeeID;
-                    int roleID = EmployeeView_RolesID;
-                    DateTime startDate = EmployeeView_StartDate;
-                    DateTime endDate = EmployeeView_EndDate;
+                DataRow employeeRow = dtEmployee.Rows[0];
 
-                    sqlCommand.CommandText = $"Select * from Employees where EmployeeID = '{employeeID}'";
-                    var reader = sqlCommand.ExecuteReader();
-                    dtEmployee.Load(reader);
-                    reader.Close();
+                bool IsHourlyWage = Utility.GetBoolFromObject(employeeRow["IsHourlyWage"]);
+                decimal dHourlyWage = Utility.GetDecimalFromObject(employeeRow["HourlyWage"]);
+                decimal dHourlyWageOT = Utility.GetDecimalFromObject(employeeRow["HourlyWageOT"]);
+                bool bIsDailyOverTime = Utility.GetBoolFromObject(employeeRow["IsDailyOverTime"]);
+                bool isUsingRoleWage = Utility.GetBoolFromObject(employeeRow["IsUsingRoleWage"]);
 
-                    sqlCommand.CommandText = $"Select * from Roles where RolesID = '{roleID}'";
-                    reader = sqlCommand.ExecuteReader();
-                    dtRoles.Load(reader);
-                    reader.Close();
+                bool isUsingRoleTipPool = Utility.GetBoolFromObject(employeeRow["IsUsingRoleTipPool"]);
+                decimal dTipRate = Utility.GetDecimalFromObject(employeeRow["TipRate"]);
+                decimal dTipRateOT = Utility.GetDecimalFromObject(employeeRow["TipRateOT"]);
+                decimal dTrainingTipRate = Utility.GetDecimalFromObject(employeeRow["TrainingTipRate"]);
+                decimal dTrainingTipRateOT = Utility.GetDecimalFromObject(employeeRow["TrainingTipRateOT"]);
+                decimal dMaxTipHour = Utility.GetDecimalFromObject(employeeRow["MaxTipHour"]);
+                decimal dMaxTipHourOT = Utility.GetDecimalFromObject(employeeRow["MaxTipHourOT"]);
+                decimal dHourlyWageOT2nd = Utility.GetDecimalFromObject(employeeRow["HourlyWageOT2nd"]);
+                bool bIsDailyOverTime2nd = Utility.GetBoolFromObject(employeeRow["IsDailyOverTime2nd"]);
 
-                    DataRow employeeRow = dtEmployee.Rows[0];
+                decimal dServiceChargesRate = Utility.GetDecimalFromObject(employeeRow["ServiceChargesRate"]);
+                decimal dServiceChargesRateOT = Utility.GetDecimalFromObject(employeeRow["ServiceChargesRateOT"]);
+                decimal dServiceChargesMaxHour = Utility.GetDecimalFromObject(employeeRow["ServiceChargesMaxHour"]);
+                decimal dServiceChargesMaxHourOT = Utility.GetDecimalFromObject(employeeRow["ServiceChargesMaxHourOT"]);
+                bool dEnableTrainingMode = Utility.GetBoolFromObject(employeeRow["EnableTrainingMode"]);
+                if (dEnableTrainingMode)
+                {
+                    dTipRate = dTrainingTipRate;
+                    dTipRateOT = dTrainingTipRateOT;
+                }
 
-                    bool IsHourlyWage = Utility.GetBoolFromObject(employeeRow["IsHourlyWage"]);
-                    decimal dHourlyWage = Utility.GetDecimalFromObject(employeeRow["HourlyWage"]);
-                    decimal dHourlyWageOT = Utility.GetDecimalFromObject(employeeRow["HourlyWageOT"]);
-                    bool bIsDailyOverTime = Utility.GetBoolFromObject(employeeRow["IsDailyOverTime"]);
-                    bool isUsingRoleWage = Utility.GetBoolFromObject(employeeRow["IsUsingRoleWage"]);
+                if (!IsHourlyWage)
+                    dHourlyWage = 0;
 
-                    bool isUsingRoleTipPool = Utility.GetBoolFromObject(employeeRow["IsUsingRoleTipPool"]);
-                    decimal dTipRate = Utility.GetDecimalFromObject(employeeRow["TipRate"]);
-                    decimal dTipRateOT = Utility.GetDecimalFromObject(employeeRow["TipRateOT"]);
-                    decimal dTrainingTipRate = Utility.GetDecimalFromObject(employeeRow["TrainingTipRate"]);
-                    decimal dTrainingTipRateOT = Utility.GetDecimalFromObject(employeeRow["TrainingTipRateOT"]);
-                    decimal dMaxTipHour = Utility.GetDecimalFromObject(employeeRow["MaxTipHour"]);
-                    decimal dMaxTipHourOT = Utility.GetDecimalFromObject(employeeRow["MaxTipHourOT"]);
-                    decimal dHourlyWageOT2nd = Utility.GetDecimalFromObject(employeeRow["HourlyWageOT2nd"]);
-                    bool bIsDailyOverTime2nd = Utility.GetBoolFromObject(employeeRow["IsDailyOverTime2nd"]);
-
-                    decimal dServiceChargesRate = Utility.GetDecimalFromObject(employeeRow["ServiceChargesRate"]);
-                    decimal dServiceChargesRateOT = Utility.GetDecimalFromObject(employeeRow["ServiceChargesRateOT"]);
-                    decimal dServiceChargesMaxHour = Utility.GetDecimalFromObject(employeeRow["ServiceChargesMaxHour"]);
-                    decimal dServiceChargesMaxHourOT = Utility.GetDecimalFromObject(employeeRow["ServiceChargesMaxHourOT"]);
-                    bool dEnableTrainingMode = Utility.GetBoolFromObject(employeeRow["EnableTrainingMode"]);
-                    if (dEnableTrainingMode)
-                    {
-                        dTipRate = dTrainingTipRate;
-                        dTipRateOT = dTrainingTipRateOT;
-                    }
+                DataRow drRole = dtRoles.Rows[0];
+                if (isUsingRoleWage)
+                {
+                    IsHourlyWage = Utility.GetBoolFromObject(drRole["IsHourlyWage"]);
+                    dHourlyWage = Utility.GetDecimalFromObject(drRole["HourlyWage"]);
+                    dHourlyWageOT = Utility.GetDecimalFromObject(drRole["HourlyWageOT"]);
+                    bIsDailyOverTime = Utility.GetBoolFromObject(drRole["IsDailyOverTime"]);
+                    bIsDailyOverTime2nd = Utility.GetBoolFromObject(drRole["IsDailyOverTime2nd"]);
+                    dHourlyWageOT2nd = Utility.GetDecimalFromObject(drRole["HourlyWageOT2nd"]);
 
                     if (!IsHourlyWage)
                         dHourlyWage = 0;
-
-                    DataRow drRole = dtRoles.Rows[0];
-                    if (isUsingRoleWage)
-                    {
-                        IsHourlyWage = Utility.GetBoolFromObject(drRole["IsHourlyWage"]);
-                        dHourlyWage = Utility.GetDecimalFromObject(drRole["HourlyWage"]);
-                        dHourlyWageOT = Utility.GetDecimalFromObject(drRole["HourlyWageOT"]);
-                        bIsDailyOverTime = Utility.GetBoolFromObject(drRole["IsDailyOverTime"]);
-                        bIsDailyOverTime2nd = Utility.GetBoolFromObject(drRole["IsDailyOverTime2nd"]);
-                        dHourlyWageOT2nd = Utility.GetDecimalFromObject(drRole["HourlyWageOT2nd"]);
-
-                        if (!IsHourlyWage)
-                            dHourlyWage = 0;
-                    }
-
-                    if (isUsingRoleTipPool)
-                    {
-                        if (dEnableTrainingMode)
-                        {
-                            dTipRate = Utility.GetDecimalFromObject(drRole["TrainingTipRate"]);
-                            dTipRateOT = Utility.GetDecimalFromObject(drRole["TrainingTipRateOT"]);
-                        }
-                        else
-                        {
-                            dTipRate = Utility.GetDecimalFromObject(drRole["TipRate"]);
-                            dTipRateOT = Utility.GetDecimalFromObject(drRole["TipRateOT"]);
-                        }
-
-                        dMaxTipHour = Utility.GetDecimalFromObject(drRole["MaxTipHour"]);
-                        dMaxTipHourOT = Utility.GetDecimalFromObject(drRole["MaxTipHourOT"]);
-
-                        dServiceChargesRate = Utility.GetDecimalFromObject(drRole["ServiceChargesRate"]);
-                        dServiceChargesRateOT = Utility.GetDecimalFromObject(drRole["ServiceChargesRateOT"]);
-                        dServiceChargesMaxHour = Utility.GetDecimalFromObject(drRole["ServiceChargesMaxHour"]);
-                        dServiceChargesMaxHourOT = Utility.GetDecimalFromObject(drRole["ServiceChargesMaxHourOT"]);
-                    }
-
-                    var sql = $"update TimeClock set " +
-                        $"HourlyWage = '{dHourlyWage}', HourlyWageOT = '{dHourlyWageOT}', HourlyWageOT2nd = '{dHourlyWageOT2nd}', " +
-                        $"IsDailyOverTime = '{bIsDailyOverTime}', IsDailyOverTime2nd = '{bIsDailyOverTime2nd}', " +
-                        $"TipRate = '{dTipRate}', TipRateOT = '{dTipRateOT}', " +
-                        $"MaxTipHour = '{dMaxTipHour}', MaxTipHourOT = '{dMaxTipHourOT}', " +
-                        $"ServiceChargesRate = '{dServiceChargesRate}', ServiceChargesRateOT = '{dServiceChargesRateOT}', " +
-                        $"ServiceChargesMaxHour = '{dServiceChargesMaxHour}', ServiceChargesMaxHourOT = '{dServiceChargesMaxHourOT}', " +
-                        $"RolesID = '{roleID}' " +
-                        $"where EmployeeID = '{employeeID}' and DateTimeIn >= '{startDate}' and DateTimeIn <= '{endDate}'";
-                    RunQueryUpdate(sqlCommand, sql);
-
-                    sql = $"update PaymentRoleDetails set TipRate = '{dTipRate}', TipRateOT = '{dTipRateOT}', RolesID = '{roleID}' " +
-                        $"where EmployeeID = '{employeeID}' and DateCreated >= '{startDate}' and DateCreated <= '{endDate}'";
-                    RunQueryUpdate(sqlCommand, sql);
-
-                    IsSuccess = true;
                 }
 
-            }
-            catch (Exception ex)
-            {
-                BLogicLogger.Exception("SyncEmployeeData in TimeClock", ex);
-            }
+                if (isUsingRoleTipPool)
+                {
+                    if (dEnableTrainingMode)
+                    {
+                        dTipRate = Utility.GetDecimalFromObject(drRole["TrainingTipRate"]);
+                        dTipRateOT = Utility.GetDecimalFromObject(drRole["TrainingTipRateOT"]);
+                    }
+                    else
+                    {
+                        dTipRate = Utility.GetDecimalFromObject(drRole["TipRate"]);
+                        dTipRateOT = Utility.GetDecimalFromObject(drRole["TipRateOT"]);
+                    }
+
+                    dMaxTipHour = Utility.GetDecimalFromObject(drRole["MaxTipHour"]);
+                    dMaxTipHourOT = Utility.GetDecimalFromObject(drRole["MaxTipHourOT"]);
+
+                    dServiceChargesRate = Utility.GetDecimalFromObject(drRole["ServiceChargesRate"]);
+                    dServiceChargesRateOT = Utility.GetDecimalFromObject(drRole["ServiceChargesRateOT"]);
+                    dServiceChargesMaxHour = Utility.GetDecimalFromObject(drRole["ServiceChargesMaxHour"]);
+                    dServiceChargesMaxHourOT = Utility.GetDecimalFromObject(drRole["ServiceChargesMaxHourOT"]);
+                }
+
+                string range = $"where EmployeeID = '{employeeID}' and DateTimeIn >= '{startDate}' and DateTimeIn <= '{endDate}'";
+                DataTable clocksBefore = Query(sqlCommand, $"select * from TimeClock {range}");
+
+                // Both updates in one execute.
+                var sql = $"update TimeClock set " +
+                    $"HourlyWage = '{dHourlyWage}', HourlyWageOT = '{dHourlyWageOT}', HourlyWageOT2nd = '{dHourlyWageOT2nd}', " +
+                    $"IsDailyOverTime = '{bIsDailyOverTime}', IsDailyOverTime2nd = '{bIsDailyOverTime2nd}', " +
+                    $"TipRate = '{dTipRate}', TipRateOT = '{dTipRateOT}', " +
+                    $"MaxTipHour = '{dMaxTipHour}', MaxTipHourOT = '{dMaxTipHourOT}', " +
+                    $"ServiceChargesRate = '{dServiceChargesRate}', ServiceChargesRateOT = '{dServiceChargesRateOT}', " +
+                    $"ServiceChargesMaxHour = '{dServiceChargesMaxHour}', ServiceChargesMaxHourOT = '{dServiceChargesMaxHourOT}', " +
+                    $"RolesID = '{roleID}' " + range + ";" + Environment.NewLine +
+                    $"update PaymentRoleDetails set TipRate = '{dTipRate}', TipRateOT = '{dTipRateOT}', RolesID = '{roleID}' " +
+                    $"where EmployeeID = '{employeeID}' and DateCreated >= '{startDate}' and DateCreated <= '{endDate}';";
+                RunQueryUpdate(sqlCommand, sql);
+
+                Func<DataRow, string, string> col = (r, c) => r.Table.Columns.Contains(c) ? Utility.GetStringFromRow(c, r) : "";
+                string name = col(employeeRow, "FirstName") + " " + col(employeeRow, "LastName");
+                return new TxResult
+                {
+                    Summary = $"Synced role '{col(drRole, "RolesName")}' (#{roleID}) for employee {name.Trim()} (#{employeeID}), " +
+                        $"{startDate:MM/dd/yyyy} - {endDate:MM/dd/yyyy}: {clocksBefore.Rows.Count} clock-in(s)",
+                    Before = clocksBefore.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "TimeClockID", "DateTimeIn", "RolesID", "HourlyWage", "TipRate", "TipRateOT")).ToList(),
+                    After = new { RolesID = roleID, HourlyWage = dHourlyWage, TipRate = dTipRate, TipRateOT = dTipRateOT },
+                };
+            });
         }
 
         private void GetEmployeeInfos()
@@ -912,192 +948,135 @@ namespace ThirdPartyTool
         }
 
 
+        /// <summary>
+        /// Add tip by sale token: the token ticket is closed and its payments move to the main ticket as tip, with
+        /// their PaymentRoleDetails, the main ticket FinalGratuity, the card transactions and their batches - all in
+        /// one transaction (see RunTicketTransaction).
+        /// </summary>
         private void UpdateTipByTokenReceipt()
         {
-            DataRow[] drs = null;
-            string scriptUpdate = string.Empty;
-            string scriptUpdatePaymentRoleDetails = string.Empty;
-            string sql = string.Empty;
-            int resultQueryUpdate = 0;
-
-            try
+            RunTicketTransaction(AuditLog.ActionName("AddTipByTokenReceipt"), (sqlCommand, merchantDb) =>
             {
-                DataTable dtSaleReceipts = new DataTable("SaleReceipts");
-                DataTable dtSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
+                DataRow[] drs = null;
+                string scriptUpdate = string.Empty;
 
-                DataTable dtTokenSaleReceipts = new DataTable("SaleReceipts");
-                DataTable dtTokenSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
-
+                DataTable dtSaleReceipts = Query(sqlCommand, $"select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = '{SaleReceiptID}'");
+                DataTable dtTokenSaleReceipts = Query(sqlCommand, $"select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = '{TokenSaleReceiptID}'");
+                DataTable dtTokenSaleReceiptPaymentDetails = Query(sqlCommand, $"select a.*, b.PaymentMethodType from " +
+                    $" SaleReceiptPaymentDetails a with (UPDLOCK, ROWLOCK) left join PaymentMethods b on a.PaymentMethodID = b.PaymentMethodID " +
+                    $" where SaleReceiptID = '{TokenSaleReceiptID}'");
                 DataTable dtPaymentRoleDetails = new DataTable("PaymentRoleDetails");
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+
+                #region verify Receipt
+                if (dtSaleReceipts.Rows.Count == 0)
                 {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
+                    ErrorMessage = "The ticket does not exist.";
+                    return null;
+                }
+                if (dtTokenSaleReceiptPaymentDetails.Rows.Count == 0)
+                {
+                    ErrorMessage = "The Token Receipt don't exist any Payment Detail.";
+                    return null;
+                }
+                #endregion
 
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-                    sqlCommand.CommandText = $"select * from SaleReceipts where SaleReceiptID = '{SaleReceiptID}'";
-                    SqlDataReader reader = sqlCommand.ExecuteReader();
-                    dtSaleReceipts.Load(reader);
-                    reader.Close();
+                object tokenBefore = new
+                {
+                    TokenTicket = AuditLog.Pick(dtTokenSaleReceipts.Rows.Cast<DataRow>().FirstOrDefault(), "SaleReceiptNumber", "TransactionStatusID", "TotalAmount"),
+                    TokenPayments = dtTokenSaleReceiptPaymentDetails.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "SaleReceiptPaymentDetailID", "SaleReceiptID", "AmountTendered", "Gratuity", "SVCFeeAmount", "MerchantFee", "CreditCardTransactionID")).ToList(),
+                    MainTicket = AuditLog.Pick(dtSaleReceipts.Rows[0], "SaleReceiptNumber", "FinalGratuity"),
+                };
 
-                    sqlCommand.CommandText = $"select * from SaleReceipts where SaleReceiptID = '{TokenSaleReceiptID}'";
-                    reader = sqlCommand.ExecuteReader();
-                    dtTokenSaleReceipts.Load(reader);
-                    reader.Close();
+                // Card transactions of the token payments, read (and locked) before anything is written.
+                List<string> cardIds = dtTokenSaleReceiptPaymentDetails.Rows.Cast<DataRow>()
+                    .Select(r => Utility.GetStringFromRow("CreditCardTransactionID", r)).Where(id => !string.IsNullOrWhiteSpace(id)).ToList();
+                DataTable cardsBefore = cardIds.Count == 0 ? new DataTable()
+                    : Query(sqlCommand, $"select * from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where ID in ({string.Join(",", cardIds.Select(id => "'" + id.Replace("'", "''") + "'"))})");
 
-                    sqlCommand.CommandText = $"select * from SaleReceiptPaymentDetails where SaleReceiptID = '{SaleReceiptID}'";
-                    reader = sqlCommand.ExecuteReader();
-                    dtSaleReceiptPaymentDetails.Load(reader);
-                    reader.Close();
+                var CashierID = Utility.GetIntFromRow("CashierID", dtSaleReceipts.Rows[0]);
+                var DateCreated = Utility.GetDateTimeFromRow("DateCreated", dtSaleReceipts.Rows[0]);
 
-                    sqlCommand.CommandText = $"select a.*, b.PaymentMethodType from " +
-                        $" SaleReceiptPaymentDetails a left join PaymentMethods b on a.PaymentMethodID = b.PaymentMethodID " +
-                        $" where SaleReceiptID = '{TokenSaleReceiptID}'";
-                    reader = sqlCommand.ExecuteReader();
-                    dtTokenSaleReceiptPaymentDetails.Load(reader);
-                    reader.Close();
+                var employeeClockInInfoEntity = Helper.GetEmployeeClockInInfoEntity(sqlCommand, CashierID, DateCreated);
 
-                    #region verify Receipt
-                    if (dtTokenSaleReceiptPaymentDetails == null || dtTokenSaleReceiptPaymentDetails.Rows.Count == 0)
+                scriptUpdate = $"    update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID = '{TokenSaleReceiptID}';";
+
+                foreach (DataRow item in dtTokenSaleReceiptPaymentDetails.Rows)
+                {
+                    item["CreatedDate"] = DateCreated;
+                    item["Gratuity"] = Utility.GetDecimalFromObject(item["AmountTendered"]) - Utility.GetDecimalFromObject(item["AmountReturn"]) + Utility.GetDecimalFromObject(item["Gratuity"]) + Utility.GetDecimalFromObject(item["SVCFeeAmount"]) - Utility.GetDecimalFromObject(item["CashDiscountAmount"]);
+
+                    if (Utility.GetDecimalFromRow("SVCFeeAmount", item) != 0)
+                        item["SVCFeeForGratuity"] = Math.Round(Utility.GetDecimalFromObject(item["Gratuity"]) * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.SVCFee / 100, 2);
+                    else
+                        item["SVCFeeForGratuity"] = 0;
+
+                    item["SVCFeeAmount"] = 0;
+
+                    if (Utility.GetDecimalFromRow("MerchantFee", item) != 0)
                     {
-                        ErrorMessage = "The Token Receipt don't exist any Payment Detail.";
-                        return;
+                        item["MerchantFee"] = Math.Round(Utility.GetDecimalFromObject(item["Gratuity"]) * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.MerchantFee / 100, 2);
+                        item["MerchantFeeForTip"] = item["MerchantFee"];
                     }
-                    #endregion
-
-                    var CashierID = Utility.GetIntFromRow("CashierID", dtSaleReceipts.Rows[0]);
-                    var DateCreated = Utility.GetDateTimeFromRow("DateCreated", dtSaleReceipts.Rows[0]);
-
-                    var employeeClockInInfoEntity = Helper.GetEmployeeClockInInfoEntity(sqlCommand, CashierID, DateCreated);
-
-                    DataTable dtSumSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
-
-                    if (dtTokenSaleReceiptPaymentDetails?.Rows.Count > 0)
+                    else
                     {
-                        scriptUpdate = $"    update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID = '{TokenSaleReceiptID}';";
-                        RunQueryUpdate(sqlCommand, scriptUpdate);
-
-                        foreach (DataRow item in dtTokenSaleReceiptPaymentDetails.Rows)
-                        {
-                            item["CreatedDate"] = DateCreated;
-                            item["Gratuity"] = Utility.GetDecimalFromObject(item["AmountTendered"]) - Utility.GetDecimalFromObject(item["AmountReturn"]) + Utility.GetDecimalFromObject(item["Gratuity"]) + Utility.GetDecimalFromObject(item["SVCFeeAmount"]) - Utility.GetDecimalFromObject(item["CashDiscountAmount"]);
-
-                            if (Utility.GetDecimalFromRow("SVCFeeAmount", item) != 0)
-                                item["SVCFeeForGratuity"] = Math.Round(Utility.GetDecimalFromObject(item["Gratuity"]) * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.SVCFee / 100, 2);
-                            else
-                                item["SVCFeeForGratuity"] = 0;
-
-                            item["SVCFeeAmount"] = 0;
-
-                            if (Utility.GetDecimalFromRow("MerchantFee", item) != 0)
-                            {
-                                item["MerchantFee"] = Math.Round(Utility.GetDecimalFromObject(item["Gratuity"]) * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.MerchantFee / 100, 2);
-                                item["MerchantFeeForTip"] = item["MerchantFee"];
-                            }
-                            else
-                            {
-                                item["MerchantFee"] = 0;
-                                item["MerchantFeeForTip"] = 0;
-                            }
-
-
-                            scriptUpdate = $"    update SaleReceiptPaymentDetails set CreatedDate = '{DateCreated}', AmountTendered = '0', SaleReceiptID = '{SaleReceiptID}', SVCFeeAmount = '{item["SVCFeeAmount"]}', SVCFeeForGratuity = '{item["SVCFeeForGratuity"]}', Gratuity = '{item["Gratuity"]}', MerchantFee = '{item["MerchantFee"]}', MerchantFeeForTip = '{item["MerchantFeeForTip"]}' where SaleReceiptPaymentDetailID = '{item["SaleReceiptPaymentDetailID"]}';";
-
-                            RunQueryUpdate(sqlCommand, scriptUpdate);
-                        }
-
-                        drs = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "");
-                        if (drs.Length > 0)
-                        {
-                            sqlCommand.CommandText = $"select top 1 * from PaymentRoleDetails where SaleReceiptID = '{SaleReceiptID}'";
-                            reader = sqlCommand.ExecuteReader();
-                            dtPaymentRoleDetails.Load(reader);
-                            reader.Close();
-
-                            scriptUpdate = string.Empty;
-                            foreach (DataRow item in dtTokenSaleReceiptPaymentDetails.Rows)
-                            {
-                                drs = dtPaymentRoleDetails.Select($"SaleReceiptID = '{item["SaleReceiptID"]}' and SaleReceiptPaymentDetailID = '{item["SaleReceiptPaymentDetailID"]}'", "");
-                                if (drs.Length > 0)
-                                {
-                                    scriptUpdate = $"update PaymentRoleDetails set Gratuity = '{item["Gratuity"]}', SVCFeeForGratuity = '{item["SVCFeeForGratuity"]}', MerchantFeeForTip = '{item["MerchantFeeForTip"]}' where ID = '{drs[0]["ID"]}';";
-                                }
-                                else
-                                {
-                                    scriptUpdate = $"    INSERT INTO PaymentRoleDetails (ID,SaleReceiptID,SaleReceiptPaymentDetailID,PaymentMethodID,PaymentMethodType,EmployeeID,RolesID,TipRate,TipRateOT,Gratuity,SVCFeeForGratuity,MerchantFeeForTip,DateCreated,PartyServiceFeeAmount,PartyServiceFeeTaxAmount,SVCFeeForPartyServiceFeeAmount,MerchantFeeForPartyServiceFeeAmount,AutoGratuityAmount,AutoGratuityTaxAmount,SVCFeeForAutoGratuityAmount,MerchantFeeForAutoGratuityAmount,AreaFeeAmount,AreaFeeTaxAmount,SVCFeeForAreaFeeAmount,MerchantFeeForAreaFeeAmount,ServiceFee,ServiceFeeTaxAmount,SVCFeeForServiceFee,MerchantFeeForServiceFee)";
-                                    scriptUpdate += $"    VALUES (NEWID(), '{SaleReceiptID}', '{item["SaleReceiptPaymentDetailID"]}', '{item["PaymentMethodID"]}', '{item["PaymentMethodType"]}', '{dtSaleReceipts.Rows[0]["CashierID"]}', '{employeeClockInInfoEntity.RolesID}', '{employeeClockInInfoEntity.TipRate}', '{employeeClockInInfoEntity.TipRateOT}', '{item["Gratuity"]}', '{item["SVCFeeForGratuity"]}', '{item["MerchantFeeForTip"]}', '{DateCreated}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}'  )";
-                                }
-
-                                RunQueryUpdate(sqlCommand, scriptUpdate);
-                            }
-                        }
+                        item["MerchantFee"] = 0;
+                        item["MerchantFeeForTip"] = 0;
                     }
 
-                    UpdateFinalGratuityForSaleReceipts(sqlCommand, SaleReceiptID);
+                    scriptUpdate += $"    update SaleReceiptPaymentDetails set CreatedDate = '{DateCreated}', AmountTendered = '0', SaleReceiptID = '{SaleReceiptID}', SVCFeeAmount = '{item["SVCFeeAmount"]}', SVCFeeForGratuity = '{item["SVCFeeForGratuity"]}', Gratuity = '{item["Gratuity"]}', MerchantFee = '{item["MerchantFee"]}', MerchantFeeForTip = '{item["MerchantFeeForTip"]}' where SaleReceiptPaymentDetailID = '{item["SaleReceiptPaymentDetailID"]}';";
                 }
 
-                if (dtTokenSaleReceiptPaymentDetails?.Rows.Count > 0)
+                drs = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "");
+                if (drs.Length > 0)
                 {
-                    string batchUnique = string.Empty;
-                    DataTable dtTransactionDetail = new DataTable("TransactionDetail");
-                    using (SqlCommand sqlCommand = new SqlCommand())
-                    using (SqlConnection conn = new SqlConnection(Helper.Merchant_Connection))
-                    {
-                        if (conn.State == ConnectionState.Closed)
-                            conn.Open();
-
-                        sqlCommand.Connection = conn;
-                        sqlCommand.CommandType = CommandType.Text;
-
-                        scriptUpdate = string.Empty;
-
-                        foreach (DataRow item in dtTokenSaleReceiptPaymentDetails.Rows)
-                        {
-                            if (!string.IsNullOrWhiteSpace(Utility.GetStringFromRow("CreditCardTransactionID", item)))
-                                scriptUpdate += $"update TransactionDetail set InvoiceNo = '{dtSaleReceipts.Rows[0]["InvoiceNum"]}', Amount = 0, Gratuity = '{item["Gratuity"]}', SubTotal= '0', TaxAmount = '0', TotalAmount = '0', TicketNumber = '{SaleReceiptNumber}', SVCFee = '0',SVCFeeForGratuity = '{item["SVCFeeForGratuity"]}',MerchantFee = '{item["MerchantFeeForTip"]}', MerchantFeeForTip = '{item["MerchantFeeForTip"]}' where ID = '{item["CreditCardTransactionID"]}'";
-                        }
-
-                        RunQueryUpdate(sqlCommand, scriptUpdate);
-                    }
+                    dtPaymentRoleDetails = Query(sqlCommand, $"select top 1 * from PaymentRoleDetails where SaleReceiptID = '{SaleReceiptID}'");
 
                     foreach (DataRow item in dtTokenSaleReceiptPaymentDetails.Rows)
                     {
-                        using (SqlCommand sqlCommand = new SqlCommand())
-                        using (SqlConnection conn = new SqlConnection(Helper.Merchant_Connection))
+                        drs = dtPaymentRoleDetails.Select($"SaleReceiptID = '{item["SaleReceiptID"]}' and SaleReceiptPaymentDetailID = '{item["SaleReceiptPaymentDetailID"]}'", "");
+                        if (drs.Length > 0)
                         {
-                            if (conn.State == ConnectionState.Closed)
-                                conn.Open();
-
-                            sqlCommand.Connection = conn;
-                            sqlCommand.CommandType = CommandType.Text;
-
-                            if (!string.IsNullOrWhiteSpace(Utility.GetStringFromRow("CreditCardTransactionID", item)))
-                            {
-                                sql = $"select distinct BatchUnique from MERCHANT.dbo.TransactionDetail where ID = '{dtTokenSaleReceiptPaymentDetails.Rows[0]["CreditCardTransactionID"]}'";
-                                sqlCommand.CommandText = sql;
-                                batchUnique = Utility.GetStringFromObject(sqlCommand.ExecuteScalar());
-                            }
+                            scriptUpdate += $"update PaymentRoleDetails set Gratuity = '{item["Gratuity"]}', SVCFeeForGratuity = '{item["SVCFeeForGratuity"]}', MerchantFeeForTip = '{item["MerchantFeeForTip"]}' where ID = '{drs[0]["ID"]}';";
                         }
-
-                        if (!string.IsNullOrWhiteSpace(batchUnique))
-                            UpdateBatchByBatchUnique(batchUnique);
+                        else
+                        {
+                            scriptUpdate += $"    INSERT INTO PaymentRoleDetails (ID,SaleReceiptID,SaleReceiptPaymentDetailID,PaymentMethodID,PaymentMethodType,EmployeeID,RolesID,TipRate,TipRateOT,Gratuity,SVCFeeForGratuity,MerchantFeeForTip,DateCreated,PartyServiceFeeAmount,PartyServiceFeeTaxAmount,SVCFeeForPartyServiceFeeAmount,MerchantFeeForPartyServiceFeeAmount,AutoGratuityAmount,AutoGratuityTaxAmount,SVCFeeForAutoGratuityAmount,MerchantFeeForAutoGratuityAmount,AreaFeeAmount,AreaFeeTaxAmount,SVCFeeForAreaFeeAmount,MerchantFeeForAreaFeeAmount,ServiceFee,ServiceFeeTaxAmount,SVCFeeForServiceFee,MerchantFeeForServiceFee)";
+                            scriptUpdate += $"    VALUES (NEWID(), '{SaleReceiptID}', '{item["SaleReceiptPaymentDetailID"]}', '{item["PaymentMethodID"]}', '{item["PaymentMethodType"]}', '{dtSaleReceipts.Rows[0]["CashierID"]}', '{employeeClockInInfoEntity.RolesID}', '{employeeClockInInfoEntity.TipRate}', '{employeeClockInInfoEntity.TipRateOT}', '{item["Gratuity"]}', '{item["SVCFeeForGratuity"]}', '{item["MerchantFeeForTip"]}', '{DateCreated}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}'  );";
+                        }
                     }
                 }
 
-                IsSuccess = true;
+                foreach (DataRow item in dtTokenSaleReceiptPaymentDetails.Rows)
+                {
+                    if (!string.IsNullOrWhiteSpace(Utility.GetStringFromRow("CreditCardTransactionID", item)))
+                        scriptUpdate += $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set InvoiceNo = '{dtSaleReceipts.Rows[0]["InvoiceNum"]}', Amount = 0, Gratuity = '{item["Gratuity"]}', SubTotal= '0', TaxAmount = '0', TotalAmount = '0', TicketNumber = '{SaleReceiptNumber}', SVCFee = '0',SVCFeeForGratuity = '{item["SVCFeeForGratuity"]}',MerchantFee = '{item["MerchantFeeForTip"]}', MerchantFeeForTip = '{item["MerchantFeeForTip"]}' where ID = '{item["CreditCardTransactionID"]}';";
+                }
 
-            }
-            catch (Exception ex)
-            {
-                ErrorMessage = $"Something went wrong while searching for the ticket.{Environment.NewLine}Please try again or contact TruongDS.";
-                BLogicLogger.Exception("UpdateTipByTokenReceipt", ex, new System.Collections.Generic.List<object>() { SaleReceiptID, TokenSaleReceiptID });
-            }
-            finally
-            {
+                // Token ticket, payments, payment roles and card transactions in one execute.
+                RunQueryUpdate(sqlCommand, scriptUpdate);
 
-            }
+                UpdateFinalGratuityForSaleReceipts(sqlCommand, SaleReceiptID);
+
+                // Every batch a moved card transaction belongs to (the old code only looked at the first one).
+                foreach (string batch in cardsBefore.Rows.Cast<DataRow>().Select(r => Utility.GetStringFromRow("BatchUnique", r))
+                    .Where(b => !string.IsNullOrWhiteSpace(b)).Distinct())
+                    RecalculateBatch(sqlCommand, merchantDb, batch);
+
+                DataTable paymentsAfter = Query(sqlCommand, $"select * from SaleReceiptPaymentDetails where SaleReceiptPaymentDetailID in ({string.Join(",", dtTokenSaleReceiptPaymentDetails.Rows.Cast<DataRow>().Select(r => "'" + r["SaleReceiptPaymentDetailID"] + "'"))})");
+                return new TxResult
+                {
+                    SaleReceiptID = SaleReceiptID,
+                    SaleReceiptNumber = dtSaleReceipts.Rows[0]["SaleReceiptNumber"],
+                    Summary = $"Moved {dtTokenSaleReceiptPaymentDetails.Rows.Count} payment(s) of token ticket #{TokenSaleReceiptNumber} to ticket #{SaleReceiptNumber} as tip " +
+                        $"({Utility.ConvertDecimalToMoneyString(dtTokenSaleReceiptPaymentDetails.Rows.Cast<DataRow>().Sum(r => Utility.GetDecimalFromRow("Gratuity", r)))}); token ticket closed",
+                    Before = tokenBefore,
+                    After = new
+                    {
+                        TokenTicket = new { TransactionStatusID = "CLO" },
+                        Payments = paymentsAfter.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "SaleReceiptPaymentDetailID", "SaleReceiptID", "AmountTendered", "Gratuity", "SVCFeeAmount", "SVCFeeForGratuity", "MerchantFee", "MerchantFeeForTip")).ToList(),
+                    },
+                };
+            });
         }
 
         private void UpdateFinalGratuityForSaleReceipts(SqlCommand sqlCommand, string saleID)
@@ -1124,7 +1103,7 @@ namespace ThirdPartyTool
         private void RunQueryUpdate(SqlCommand sqlCommand, string scriptUpdate, SqlParameter[] cmdParams = null)
         {
             BLogicLogger.Error($"Run Script for {sqlCommand.Connection.Database} : {scriptUpdate}");
-            sqlCommand.CommandText = scriptUpdate;
+            sqlCommand.CommandText = SqlSafety.LowPriority + scriptUpdate;
 
             if (cmdParams != null)
             {
@@ -1142,6 +1121,20 @@ namespace ThirdPartyTool
                 BLogicLogger.Exception("RunQueryUpdate", null, new System.Collections.Generic.List<object>() { scriptUpdate });
                 throw new Exception();
             }
+            AuditLog.Statement(sqlCommand.Connection.Database, scriptUpdate, cmdParams, AuditAction(), AuditSaleReceiptID());
+        }
+
+        /// <summary>Audit "Action" for statements of this process (e.g. VoidReceipt, AddTipForPaymentDetail).</summary>
+        private string AuditAction()
+        {
+            return CurrentProcessName == ProcessNameEnum.None ? null : CurrentProcessName.ToString();
+        }
+
+        /// <summary>Ticket this process works on, used when the statement itself does not name one.</summary>
+        private string AuditSaleReceiptID()
+        {
+            if (!string.IsNullOrWhiteSpace(requestModel?.SaleReceiptID)) return requestModel.SaleReceiptID;
+            return string.IsNullOrWhiteSpace(SaleReceiptID) ? null : SaleReceiptID;
         }
 
         private void UpdateBatchByBatchUnique(object batchUnique)
@@ -1215,159 +1208,124 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>
+        /// Add tip to one payment: payment tip/fees, its PaymentRoleDetails row, the ticket FinalGratuity, the card
+        /// transaction and its batch - all in one transaction (see RunTicketTransaction).
+        /// </summary>
         private void AddTipForPaymentDetail()
         {
-            DataRow[] drs = null;
-            string scriptUpdate = string.Empty;
-            string scriptUpdatePaymentRoleDetails = string.Empty;
-            string sql = string.Empty;
-            int resultQueryUpdate = 0;
-
-            try
+            RunTicketTransaction(AuditLog.ActionName("AddTipForPaymentDetail"), (sqlCommand, merchantDb) =>
             {
+                DataRow[] drs = null;
+                string scriptUpdate = string.Empty;
                 SaleReceiptPaymentDetailEntity paymentDetailEntity = null;
 
-                DataTable dtSaleReceipts = new DataTable("SaleReceipts");
-                DataTable dtSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
-
+                DataTable dtSaleReceipts = Query(sqlCommand, $"select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = '{SaleReceiptID}'");
+                DataTable dtSaleReceiptPaymentDetails = Query(sqlCommand, $"select a.*, b.PaymentMethodType from " +
+                    $" SaleReceiptPaymentDetails a with (UPDLOCK, ROWLOCK) left join PaymentMethods b on a.PaymentMethodID = b.PaymentMethodID " +
+                    $" where SaleReceiptPaymentDetailID = '{SaleReceiptPaymentDetailID}'");
                 DataTable dtPaymentRoleDetails = new DataTable("PaymentRoleDetails");
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+
+                #region verify Receipt
+                if (dtSaleReceipts.Rows.Count == 0 || dtSaleReceiptPaymentDetails.Rows.Count == 0)
                 {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-                    sqlCommand.CommandText = $"select * from SaleReceipts where SaleReceiptID = '{SaleReceiptID}'";
-                    SqlDataReader reader = sqlCommand.ExecuteReader();
-                    dtSaleReceipts.Load(reader);
-                    reader.Close();
-
-                    sqlCommand.CommandText = $"select a.*, b.PaymentMethodType from " +
-                        $" SaleReceiptPaymentDetails a left join PaymentMethods b on a.PaymentMethodID = b.PaymentMethodID " +
-                        $" where SaleReceiptPaymentDetailID = '{SaleReceiptPaymentDetailID}'";
-                    reader = sqlCommand.ExecuteReader();
-                    dtSaleReceiptPaymentDetails.Load(reader);
-                    reader.Close();
-
-                    #region verify Receipt
-                    if (dtSaleReceiptPaymentDetails == null || dtSaleReceiptPaymentDetails.Rows.Count == 0)
-                    {
-                        ErrorMessage = "The Receipt don't exist any Payment Detail.";
-                        return;
-                    }
-
-                    paymentDetailEntity = SaleReceiptPaymentDetailEntity.FromDataRow(dtSaleReceiptPaymentDetails.Rows[0]);
-
-                    paymentDetailEntity.Gratuity = AddTipForPaymentDetail_Gratuity;
-
-                    if (paymentDetailEntity.SVCFeeAmount != 0)
-                        paymentDetailEntity.SVCFeeForGratuity = Math.Round(paymentDetailEntity.Gratuity * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.SVCFee / 100, 2);
-                    else
-                        paymentDetailEntity.SVCFeeForGratuity = 0;
-
-                    if (paymentDetailEntity.MerchantFee != 0)
-                    {
-                        paymentDetailEntity.MerchantFee = Math.Round((paymentDetailEntity.AmountTendered - paymentDetailEntity.AmountReturn + paymentDetailEntity.Gratuity) * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.MerchantFee / 100, 2);
-                        paymentDetailEntity.MerchantFeeForTip = Math.Round(paymentDetailEntity.Gratuity * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.MerchantFee / 100, 2);
-                    }
-                    else
-                    {
-                        paymentDetailEntity.MerchantFee = 0;
-                        paymentDetailEntity.MerchantFeeForTip = 0;
-                    }
-
-                    #endregion
-
-                    var CashierID = Utility.GetIntFromRow("CashierID", dtSaleReceipts.Rows[0]);
-                    var DateCreated = Utility.GetDateTimeFromRow("DateCreated", dtSaleReceipts.Rows[0]);
-
-                    var employeeClockInInfoEntity = Helper.GetEmployeeClockInInfoEntity(sqlCommand, CashierID, DateCreated);
-
-                    if (dtSaleReceiptPaymentDetails?.Rows.Count > 0)
-                    {
-                        scriptUpdate = $"    update SaleReceiptPaymentDetails set Gratuity = '{paymentDetailEntity.Gratuity}', " +
-                            $" SVCFeeForGratuity = '{paymentDetailEntity.SVCFeeForGratuity}', " +
-                            $" MerchantFee = '{paymentDetailEntity.MerchantFee}', " +
-                            $" MerchantFeeForTip = '{paymentDetailEntity.MerchantFeeForTip}' " +
-                            $" where SaleReceiptPaymentDetailID = '{paymentDetailEntity.SaleReceiptPaymentDetailID}';";
-
-                        RunQueryUpdate(sqlCommand, scriptUpdate);
-
-                        drs = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "");
-                        if (drs.Length > 0)
-                        {
-                            sqlCommand.CommandText = $"select top 1 * from PaymentRoleDetails where SaleReceiptID = '{SaleReceiptID}' and SaleReceiptPaymentDetailID = '{SaleReceiptPaymentDetailID}'";
-                            reader = sqlCommand.ExecuteReader();
-                            dtPaymentRoleDetails.Load(reader);
-                            reader.Close();
-
-                            scriptUpdate = string.Empty;
-
-                            drs = dtPaymentRoleDetails.Select($"SaleReceiptID = '{paymentDetailEntity.SaleReceiptID}' and SaleReceiptPaymentDetailID = '{paymentDetailEntity.SaleReceiptPaymentDetailID}'", "");
-                            if (drs.Length > 0)
-                            {
-                                scriptUpdate += $"update PaymentRoleDetails set Gratuity = '{paymentDetailEntity.Gratuity}', SVCFeeForGratuity = '{paymentDetailEntity.SVCFeeForGratuity}', MerchantFeeForTip = '{paymentDetailEntity.MerchantFeeForTip}' where ID = '{drs[0]["ID"]}';";
-                            }
-                            else
-                            {
-                                scriptUpdate += $"    INSERT INTO PaymentRoleDetails (ID,SaleReceiptID,SaleReceiptPaymentDetailID,PaymentMethodID,PaymentMethodType,EmployeeID,RolesID,TipRate,TipRateOT,Gratuity,SVCFeeForGratuity,MerchantFeeForTip,DateCreated,PartyServiceFeeAmount,PartyServiceFeeTaxAmount,SVCFeeForPartyServiceFeeAmount,MerchantFeeForPartyServiceFeeAmount,AutoGratuityAmount,AutoGratuityTaxAmount,SVCFeeForAutoGratuityAmount,MerchantFeeForAutoGratuityAmount,AreaFeeAmount,AreaFeeTaxAmount,SVCFeeForAreaFeeAmount,MerchantFeeForAreaFeeAmount,ServiceFee,ServiceFeeTaxAmount,SVCFeeForServiceFee,MerchantFeeForServiceFee)";
-                                scriptUpdate += $"    VALUES (NEWID(), '{paymentDetailEntity.SaleReceiptID}', '{paymentDetailEntity.SaleReceiptPaymentDetailID}', '{paymentDetailEntity.PaymentMethodID}', '{paymentDetailEntity.PaymentMethodType}', '{dtSaleReceipts.Rows[0]["CashierID"]}', '{employeeClockInInfoEntity.RolesID}', '{employeeClockInInfoEntity.TipRate}', '{employeeClockInInfoEntity.TipRateOT}', '{paymentDetailEntity.Gratuity}', '{paymentDetailEntity.SVCFeeForGratuity}', '{paymentDetailEntity.MerchantFeeForTip}', '{DateCreated}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}'  )";
-                            }
-
-                            RunQueryUpdate(sqlCommand, scriptUpdate);
-                        }
-                    }
-
-                    UpdateFinalGratuityForSaleReceipts(sqlCommand, SaleReceiptID);
-
+                    ErrorMessage = "The Receipt don't exist any Payment Detail.";
+                    return null;
                 }
 
-                string batchUnique = string.Empty;
+                DataRow paymentBefore = dtSaleReceiptPaymentDetails.Rows[0];
+                paymentDetailEntity = SaleReceiptPaymentDetailEntity.FromDataRow(paymentBefore);
+
+                paymentDetailEntity.Gratuity = AddTipForPaymentDetail_Gratuity;
+
+                if (paymentDetailEntity.SVCFeeAmount != 0)
+                    paymentDetailEntity.SVCFeeForGratuity = Math.Round(paymentDetailEntity.Gratuity * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.SVCFee / 100, 2);
+                else
+                    paymentDetailEntity.SVCFeeForGratuity = 0;
+
+                if (paymentDetailEntity.MerchantFee != 0)
+                {
+                    paymentDetailEntity.MerchantFee = Math.Round((paymentDetailEntity.AmountTendered - paymentDetailEntity.AmountReturn + paymentDetailEntity.Gratuity) * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.MerchantFee / 100, 2);
+                    paymentDetailEntity.MerchantFeeForTip = Math.Round(paymentDetailEntity.Gratuity * POSConfig.Configuration.ConfigValue.CreditCardConfigValue.MerchantFee / 100, 2);
+                }
+                else
+                {
+                    paymentDetailEntity.MerchantFee = 0;
+                    paymentDetailEntity.MerchantFeeForTip = 0;
+                }
+                #endregion
+
+                // Card transaction, read (and locked) before anything is written.
+                DataRow saleBefore = null;
                 if (!string.IsNullOrWhiteSpace(paymentDetailEntity.CreditCardTransactionID))
                 {
-                    DataTable dtTransactionDetail = new DataTable("TransactionDetail");
-                    using (SqlCommand sqlCommand = new SqlCommand())
-                    using (SqlConnection conn = new SqlConnection(Helper.Merchant_Connection))
+                    DataTable sale = Query(sqlCommand, $"select * from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where ID = '{paymentDetailEntity.CreditCardTransactionID}'");
+                    saleBefore = sale.Rows.Count > 0 ? sale.Rows[0] : null;
+                }
+
+                var CashierID = Utility.GetIntFromRow("CashierID", dtSaleReceipts.Rows[0]);
+                var DateCreated = Utility.GetDateTimeFromRow("DateCreated", dtSaleReceipts.Rows[0]);
+
+                var employeeClockInInfoEntity = Helper.GetEmployeeClockInInfoEntity(sqlCommand, CashierID, DateCreated);
+
+                scriptUpdate = $"    update SaleReceiptPaymentDetails set Gratuity = '{paymentDetailEntity.Gratuity}', " +
+                    $" SVCFeeForGratuity = '{paymentDetailEntity.SVCFeeForGratuity}', " +
+                    $" MerchantFee = '{paymentDetailEntity.MerchantFee}', " +
+                    $" MerchantFeeForTip = '{paymentDetailEntity.MerchantFeeForTip}' " +
+                    $" where SaleReceiptPaymentDetailID = '{paymentDetailEntity.SaleReceiptPaymentDetailID}';";
+
+                drs = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "");
+                if (drs.Length > 0)
+                {
+                    dtPaymentRoleDetails = Query(sqlCommand, $"select top 1 * from PaymentRoleDetails where SaleReceiptID = '{SaleReceiptID}' and SaleReceiptPaymentDetailID = '{SaleReceiptPaymentDetailID}'");
+
+                    drs = dtPaymentRoleDetails.Select($"SaleReceiptID = '{paymentDetailEntity.SaleReceiptID}' and SaleReceiptPaymentDetailID = '{paymentDetailEntity.SaleReceiptPaymentDetailID}'", "");
+                    if (drs.Length > 0)
                     {
-                        if (conn.State == ConnectionState.Closed)
-                            conn.Open();
-
-                        sqlCommand.Connection = conn;
-                        sqlCommand.CommandType = CommandType.Text;
-
-                        scriptUpdate = $"update TransactionDetail set Gratuity = '{paymentDetailEntity.Gratuity}'," +
-                            $" SVCFeeForGratuity = '{paymentDetailEntity.SVCFeeForGratuity}'," +
-                            $" MerchantFee = '{paymentDetailEntity.MerchantFee}'," +
-                            $" Total = Amount + {paymentDetailEntity.Gratuity}," +
-                            $" MerchantFeeForTip = '{paymentDetailEntity.MerchantFeeForTip}' " +
-                            $" where ID = '{paymentDetailEntity.CreditCardTransactionID}'";
-
-                        RunQueryUpdate(sqlCommand, scriptUpdate);
-
-                        sql = $"select distinct BatchUnique from MERCHANT.dbo.TransactionDetail where ID = '{paymentDetailEntity.CreditCardTransactionID}'";
-                        sqlCommand.CommandText = sql;
-                        batchUnique = Utility.GetStringFromObject(sqlCommand.ExecuteScalar());
+                        scriptUpdate += $"update PaymentRoleDetails set Gratuity = '{paymentDetailEntity.Gratuity}', SVCFeeForGratuity = '{paymentDetailEntity.SVCFeeForGratuity}', MerchantFeeForTip = '{paymentDetailEntity.MerchantFeeForTip}' where ID = '{drs[0]["ID"]}';";
+                    }
+                    else
+                    {
+                        scriptUpdate += $"    INSERT INTO PaymentRoleDetails (ID,SaleReceiptID,SaleReceiptPaymentDetailID,PaymentMethodID,PaymentMethodType,EmployeeID,RolesID,TipRate,TipRateOT,Gratuity,SVCFeeForGratuity,MerchantFeeForTip,DateCreated,PartyServiceFeeAmount,PartyServiceFeeTaxAmount,SVCFeeForPartyServiceFeeAmount,MerchantFeeForPartyServiceFeeAmount,AutoGratuityAmount,AutoGratuityTaxAmount,SVCFeeForAutoGratuityAmount,MerchantFeeForAutoGratuityAmount,AreaFeeAmount,AreaFeeTaxAmount,SVCFeeForAreaFeeAmount,MerchantFeeForAreaFeeAmount,ServiceFee,ServiceFeeTaxAmount,SVCFeeForServiceFee,MerchantFeeForServiceFee)";
+                        scriptUpdate += $"    VALUES (NEWID(), '{paymentDetailEntity.SaleReceiptID}', '{paymentDetailEntity.SaleReceiptPaymentDetailID}', '{paymentDetailEntity.PaymentMethodID}', '{paymentDetailEntity.PaymentMethodType}', '{dtSaleReceipts.Rows[0]["CashierID"]}', '{employeeClockInInfoEntity.RolesID}', '{employeeClockInInfoEntity.TipRate}', '{employeeClockInInfoEntity.TipRateOT}', '{paymentDetailEntity.Gratuity}', '{paymentDetailEntity.SVCFeeForGratuity}', '{paymentDetailEntity.MerchantFeeForTip}', '{DateCreated}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}', '{0}'  );";
                     }
                 }
 
+                if (saleBefore != null)
+                {
+                    scriptUpdate += $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set Gratuity = '{paymentDetailEntity.Gratuity}'," +
+                        $" SVCFeeForGratuity = '{paymentDetailEntity.SVCFeeForGratuity}'," +
+                        $" MerchantFee = '{paymentDetailEntity.MerchantFee}'," +
+                        $" Total = Amount + {paymentDetailEntity.Gratuity}," +
+                        $" MerchantFeeForTip = '{paymentDetailEntity.MerchantFeeForTip}' " +
+                        $" where ID = '{paymentDetailEntity.CreditCardTransactionID}';";
+                }
 
+                // Payment, payment role and card transaction in one execute.
+                RunQueryUpdate(sqlCommand, scriptUpdate);
+
+                UpdateFinalGratuityForSaleReceipts(sqlCommand, SaleReceiptID);
+
+                string batchUnique = saleBefore == null ? "" : Utility.GetStringFromRow("BatchUnique", saleBefore);
                 if (!string.IsNullOrWhiteSpace(batchUnique))
-                    UpdateBatchByBatchUnique(batchUnique);
+                    RecalculateBatch(sqlCommand, merchantDb, batchUnique);
 
-                IsSuccess = true;
+                DataRow paymentAfter = Query(sqlCommand, $"select * from SaleReceiptPaymentDetails where SaleReceiptPaymentDetailID = '{SaleReceiptPaymentDetailID}'").Rows[0];
+                DataRow saleAfter = saleBefore == null ? null
+                    : Query(sqlCommand, $"select * from {merchantDb}.dbo.TransactionDetail where ID = '{paymentDetailEntity.CreditCardTransactionID}'").Rows.Cast<DataRow>().FirstOrDefault();
+                string[] paymentColumns = { "SaleReceiptPaymentDetailID", "AmountTendered", "Gratuity", "SVCFeeForGratuity", "MerchantFee", "MerchantFeeForTip" };
+                string[] saleColumns = { "ID", "Number", "Amount", "Gratuity", "Total", "SVCFeeForGratuity", "MerchantFee", "MerchantFeeForTip", "BatchUnique", "BatchTotal" };
 
-            }
-            catch (Exception ex)
-            {
-                ErrorMessage = $"Something went wrong while searching for the ticket.{Environment.NewLine}Please try again or contact TruongDS.";
-                BLogicLogger.Exception("AddTipForPaymentDetail in ProcessForm", ex, new System.Collections.Generic.List<object>() { SaleReceiptID, SaleReceiptPaymentDetailID, AddTipForPaymentDetail_Gratuity });
-            }
-            finally
-            {
-
-            }
+                return new TxResult
+                {
+                    SaleReceiptID = SaleReceiptID,
+                    SaleReceiptNumber = dtSaleReceipts.Rows[0]["SaleReceiptNumber"],
+                    Summary = $"Tip {Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("Gratuity", paymentBefore))} -> {Utility.ConvertDecimalToMoneyString(paymentDetailEntity.Gratuity)} " +
+                        $"on payment {SaleReceiptPaymentDetailID}" + (saleBefore != null ? $", card transaction {Utility.GetStringFromRow("Number", saleBefore)}" : ""),
+                    Before = new { Payment = AuditLog.Pick(paymentBefore, paymentColumns), CardTransaction = AuditLog.Pick(saleBefore, saleColumns) },
+                    After = new { Payment = AuditLog.Pick(paymentAfter, paymentColumns), CardTransaction = AuditLog.Pick(saleAfter, saleColumns) },
+                };
+            });
         }
 
         private void ProcessSettleBatchOffline()
@@ -1675,12 +1633,16 @@ namespace ThirdPartyTool
 
                     sqlCommand.Connection = conn;
                     sqlCommand.CommandType = CommandType.Text;
-                    sqlCommand.CommandText = sql;
+                    sqlCommand.CommandText = SqlSafety.LowPriority + sql;
                     var result = sqlCommand.ExecuteNonQuery();
 
                     if (result <= 0)
                     {
                         BLogicLogger.Error($"ProcessBatchCloseLocal error with:  {sql}");
+                    }
+                    else
+                    {
+                        AuditLog.Statement(conn.Database, sql, null, "ProcessBatchCloseLocal");
                     }
                 }
             }
@@ -1806,71 +1768,93 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>
+        /// Close ticket: status CLO, its PaymentRoleDetails removed, its card transactions taken out of their batch
+        /// (BatchStatus Closed, BatchUnique empty) and those batches recalculated. One transaction on one connection
+        /// (Merchant reached by name): all of it is saved or none of it, with one audit row.
+        /// </summary>
         public void CloseReceipt()
         {
             try
             {
-                DataTable dtEmployee = new DataTable("Employees");
-                DataTable dtRoles = new DataTable("Roles");
-
-                DataTable dtBatch = new DataTable("TransactionDetail");
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
-                {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    var sql = $"update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID = '{SaleReceiptID}'; ";
-
-                    RunQueryUpdate(sqlCommand, sql);
-
-                    DataRow[] drs = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "");
-                    if (drs.Length > 0)
-                    {
-                        sql = $"delete from PaymentRoleDetails where SaleReceiptID = '{SaleReceiptID}'; ";
-
-                        RunQueryUpdate(sqlCommand, sql);
-                    }
-                }
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.Merchant_Connection))
-                {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    var sql = $"select distinct BatchUnique from TransactionDetail where ISNULL(BatchUnique, '') <> '' and " +
-                        $" ID in (select CreditCardTransactionID from {Helper.BLOGICPOS7_Name}.dbo.SaleReceiptPaymentDetails a where a.SaleReceiptID = '{SaleReceiptID}' and ISNULL(CreditCardTransactionID, '') <> '')";
-                    sqlCommand.CommandText = sql;
-                    SqlDataReader reader = sqlCommand.ExecuteReader();
-                    dtBatch.Load(reader);
-                    reader.Close();
-
-                    sql = $"update TransactionDetail set BatchStatus = 'Closed', BatchUnique = '{Guid.Empty}' " +
-                        $"where ID in (select CreditCardTransactionID from {Helper.BLOGICPOS7_Name}.dbo.SaleReceiptPaymentDetails a where a.SaleReceiptID = '{SaleReceiptID}' and ISNULL(CreditCardTransactionID, '') <> '')";
-
-                    RunQueryUpdate(sqlCommand, sql);
-
-                }
-
-                foreach (DataRow item in dtBatch.Rows)
-                {
-                    UpdateBatchByBatchUnique(item["BatchUnique"]);
-                }
+                SqlSafety.RunWithRetry(CloseReceiptOnce);
                 IsSuccess = true;
-
+            }
+            catch (Exception ex) when (SqlSafety.IsBusy(ex))
+            {
+                ErrorMessage = SqlSafety.BusyMessage;
+                BLogicLogger.Exception("CloseReceipt gave up after retries", ex);
             }
             catch (Exception ex)
             {
+                ErrorMessage = ex.Message;
                 BLogicLogger.Exception("CloseReceipt in ProcessForm", ex);
             }
+            finally
+            {
+                AuditLog.EndCapture();
+            }
         }
+
+        private void CloseReceiptOnce()
+        {
+            string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
+            bool hasPaymentRoles = CurrentTableInDatabaseBLogicPOS7 == null
+                || CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "").Length > 0;
+            string cardIds = "select CreditCardTransactionID from SaleReceiptPaymentDetails where SaleReceiptID = @id and ISNULL(CreditCardTransactionID, '') <> ''";
+
+            using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+            {
+                conn.Open();
+                SqlSafety.PrepareTransactionalSession(conn);
+                using (SqlTransaction transaction = conn.BeginTransaction())
+                using (SqlCommand cmd = conn.CreateCommand())
+                {
+                    cmd.Transaction = transaction;
+                    AuditLog.BeginCapture();
+
+                    DataTable receipt = LoadRows(cmd, "select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", SaleReceiptID);
+                    if (receipt.Rows.Count == 0)
+                        throw new Exception("Ticket not found.");
+                    DataTable cardsBefore = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where ID in ({cardIds})", SaleReceiptID);
+                    List<string> batches = cardsBefore.Rows.Cast<DataRow>().Select(r => Utility.GetStringFromRow("BatchUnique", r))
+                        .Where(b => !string.IsNullOrWhiteSpace(b) && b != Guid.Empty.ToString()).Distinct().ToList();
+                    int rolesBefore = hasPaymentRoles ? Convert.ToInt32(LoadRows(cmd, "select count(*) from PaymentRoleDetails where SaleReceiptID = @id", SaleReceiptID).Rows[0][0]) : 0;
+
+                    // The three changes, sent as one batch inside the transaction.
+                    string sql = "update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID = @id;" + Environment.NewLine +
+                        (hasPaymentRoles ? "delete from PaymentRoleDetails where SaleReceiptID = @id;" + Environment.NewLine : "") +
+                        $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set BatchStatus = 'Closed', BatchUnique = @empty where ID in ({cardIds});";
+                    ExecuteLogged(cmd, sql, new SqlParameter("@id", SaleReceiptID), new SqlParameter("@empty", Guid.Empty.ToString()));
+
+                    foreach (string batch in batches)
+                        RecalculateBatch(cmd, merchantDb, batch);
+
+                    DataTable cardsAfter = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail where ID in ({cardIds})", SaleReceiptID);
+                    DataRow ticket = receipt.Rows[0];
+                    object before = new
+                    {
+                        Ticket = AuditLog.Pick(ticket, "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "PaidAmount"),
+                        PaymentRoleDetails = rolesBefore,
+                        CardTransactions = cardsBefore.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "BatchStatus", "BatchUnique", "Total")).ToList(),
+                    };
+                    object after = new
+                    {
+                        Ticket = new { TransactionStatusID = "CLO" },
+                        PaymentRoleDetails = 0,
+                        CardTransactions = cardsAfter.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "BatchStatus", "BatchUnique", "Total")).ToList(),
+                        RecalculatedBatches = batches,
+                    };
+                    string summary = $"Closed ticket #{ticket["SaleReceiptNumber"]} (was {ticket["TransactionStatusID"]})" +
+                        (rolesBefore > 0 ? $", removed {rolesBefore} payment role row(s)" : "") +
+                        (cardsBefore.Rows.Count > 0 ? $", took {cardsBefore.Rows.Count} card transaction(s) out of {batches.Count} batch(es)" : "");
+                    AuditLog.Write(cmd, AuditLog.ActionName("CloseReceipt"), SaleReceiptID, ticket["SaleReceiptNumber"], summary, before, after, AuditLog.EndCapture());
+
+                    transaction.Commit();
+                }
+            }
+        }
+
 
         public void HotFix_UpgradeTaxForTicket()
         {
@@ -2559,39 +2543,25 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>
+        /// Re-sync item types: lines of the date range with ItemGroupID 0 get their item's group. One set-based
+        /// statement (atomic and short), instead of one update per item group.
+        /// </summary>
         private void ReSyncItemType()
         {
-            try
+            RunTicketTransaction(AuditLog.ActionName("ReSyncItemType"), (sqlCommand, merchantDb) =>
             {
-                DataTable dtItems = new DataTable("Tables");
+                string groups = $"select distinct a.GroupID, c.ItemGroupID from SaleReceiptDetails a left join SaleReceipts b on a.SaleReceiptID = b.SaleReceiptID left join Items c on a.ItemID = c.ItemID" +
+                    $" where (a.PriceInitial is null or a.PriceInitial = 'P') and a.ItemGroupID = '0' and b.StartDate >= '{Item_StartDate}' and b.StartDate <= '{Item_EndDate}' and c.ItemGroupID is not null";
+                int groupCount = Query(sqlCommand, groups).Rows.Count;
 
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (var conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+                RunQueryUpdate(sqlCommand, $";with g as ({groups}) update d set ItemGroupID = g.ItemGroupID from SaleReceiptDetails d with (ROWLOCK) join g on d.GroupID = g.GroupID;");
+
+                return new TxResult
                 {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    sqlCommand.CommandText = $"select distinct a.GroupID, c.ItemGroupID from SaleReceiptDetails a left join SaleReceipts b on a.SaleReceiptID = b.SaleReceiptID left join Items c on a.ItemID = c.ItemID" +
-                        $" where(a.PriceInitial is null or a.PriceInitial = 'P') and a.ItemGroupID = '0' and b.StartDate >= '{Item_StartDate}' and b.StartDate <= '{Item_EndDate}' ";
-                    var reader = sqlCommand.ExecuteReader();
-                    dtItems.Load(reader);
-                    reader.Close();
-
-                    foreach (DataRow item in dtItems.Rows)
-                    {
-                        RunQueryUpdate(sqlCommand, $"update SaleReceiptDetails set ItemGroupID = '{item["ItemGroupID"]}' where GroupID = '{item["GroupID"]}'");
-                    }
-
-                    IsSuccess = true;
-                }
-            }
-            catch (Exception ex)
-            {
-                BLogicLogger.Exception("GetListTableInDatabaseBLogicPOS7", ex);
-            }
+                    Summary = $"Re-synced item types for {groupCount} item group(s) of tickets started {Item_StartDate:MM/dd/yyyy} - {Item_EndDate:MM/dd/yyyy}",
+                };
+            });
         }
 
         private void EmployeePaycor_GetEmployees()
@@ -2990,160 +2960,94 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>Void ticket: status VOID (-115), payment roles removed, card Sales voided - one transaction.</summary>
         public void VoidReceipt()
         {
-            try
-            {
-                string sql = string.Empty;
-                DataTable dtSaleReceiptPaymentDetails = new DataTable("Employees");
-                DataTable dtRoles = new DataTable("Roles");
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
-                {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    sql = $" update SaleReceipts set TransactionStatusID = 'VOID', ReturnCode = '-115' where SaleReceiptID = '{SaleReceiptID}'; ";
-
-                    RunQueryUpdate(sqlCommand, sql);
-                }
-
-                VoidTransactionDetail();
-
-                IsSuccess = true;
-
-            }
-            catch (Exception ex)
-            {
-                BLogicLogger.Exception("CloseReceipt in ProcessForm", ex);
-            }
+            RunTicketTransaction(AuditLog.ActionName("VoidReceipt"), (sqlCommand, merchantDb) =>
+                VoidOrCancel(sqlCommand, merchantDb, "VOID", "-115", deletePayments: false));
         }
 
+        /// <summary>Cancel ticket: status CANR (-106), payment roles removed, card Sales voided, payments deleted - one transaction.</summary>
         public void CancelReceipt()
         {
-            try
-            {
-                string sql = string.Empty;
-                DataTable dtSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
-                {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    sql = $" update SaleReceipts set TransactionStatusID = 'CANR', ReturnCode = '-106' where SaleReceiptID = '{SaleReceiptID}'; ";
-
-                    RunQueryUpdate(sqlCommand, sql);
-                }
-
-                VoidTransactionDetail();
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
-                {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    foreach (DataRow item in dtSaleReceiptPaymentDetails.Rows)
-                    {
-                        sql = $"delete from SaleReceiptPaymentDetails where SaleReceiptPaymentDetailID = '{item["SaleReceiptPaymentDetailID"]}'";
-                        RunQueryUpdate(sqlCommand, sql);
-                    }
-                }
-
-                IsSuccess = true;
-
-            }
-            catch (Exception ex)
-            {
-                BLogicLogger.Exception("CloseReceipt in ProcessForm", ex);
-            }
+            RunTicketTransaction(AuditLog.ActionName("CancelReceipt"), (sqlCommand, merchantDb) =>
+                VoidOrCancel(sqlCommand, merchantDb, "CANR", "-106", deletePayments: true));
         }
 
-        private void VoidTransactionDetail()
+        /// <summary>
+        /// Shared body of Void / Cancel, run inside RunTicketTransaction: ticket status, PaymentRoleDetails, each card
+        /// Sale set VOIDED with a VoidSale copy, its batch recalculated, and (Cancel) the payment rows deleted.
+        /// </summary>
+        private TxResult VoidOrCancel(SqlCommand sqlCommand, string merchantDb, string status, string returnCode, bool deletePayments)
         {
-            string sql = string.Empty;
-
-            DataTable dtSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
-
-            using (SqlCommand sqlCommand = new SqlCommand())
-            using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+            DataTable receipt = Query(sqlCommand, $"select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = '{SaleReceiptID}'");
+            if (receipt.Rows.Count == 0)
             {
-                if (conn.State == ConnectionState.Closed)
-                    conn.Open();
-                sqlCommand.Connection = conn;
-                sqlCommand.CommandType = CommandType.Text;
-
-                DataRow[] drs = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "");
-                if (drs.Length > 0)
-                {
-                    sql = $"delete from PaymentRoleDetails where SaleReceiptID = '{SaleReceiptID}'; ";
-
-                    RunQueryUpdate(sqlCommand, sql);
-                }
-
-                sqlCommand.CommandText = $"select * from SaleReceiptPaymentDetails where SaleReceiptID = '{SaleReceiptID}'";
-                SqlDataReader reader = sqlCommand.ExecuteReader();
-                dtSaleReceiptPaymentDetails.Load(reader);
-                reader.Close();
+                ErrorMessage = "The ticket does not exist.";
+                return null;
             }
+            DataTable payments = Query(sqlCommand, $"select * from SaleReceiptPaymentDetails with (UPDLOCK, ROWLOCK) where SaleReceiptID = '{SaleReceiptID}'");
 
-            using (SqlCommand sqlCommand = new SqlCommand())
-            using (SqlConnection conn = new SqlConnection(Helper.Merchant_Connection))
+            string sql = $" update SaleReceipts set TransactionStatusID = '{status}', ReturnCode = '{returnCode}' where SaleReceiptID = '{SaleReceiptID}'; ";
+            if (CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "").Length > 0)
+                sql += $"delete from PaymentRoleDetails where SaleReceiptID = '{SaleReceiptID}'; ";
+            RunQueryUpdate(sqlCommand, sql);
+
+            // Card Sales: VOIDED + a VoidSale copy (same as before), then their batches.
+            List<string> voided = new List<string>();
+            HashSet<string> batches = new HashSet<string>();
+            foreach (DataRow item in payments.Rows)
             {
-                if (conn.State == ConnectionState.Closed)
-                    conn.Open();
+                if (Utility.GetIntFromRow("PaymentMethodID", item) != 2 || !Utility.GetStringFromRow("CreditCardTransactionType", item).Contains("Sale"))
+                    continue;
 
-                sqlCommand.Connection = conn;
-                sqlCommand.CommandType = CommandType.Text;
+                DataTable dtTransactionDetail = Query(sqlCommand, $"select * from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where ID = '{item["CreditCardTransactionID"]}'");
+                dtTransactionDetail.TableName = "TransactionDetail";
+                if (dtTransactionDetail.Rows.Count == 0)
+                    continue;
 
-                foreach (DataRow item in dtSaleReceiptPaymentDetails.Rows)
+                RunQueryUpdate(sqlCommand, $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set TranStatus = 'VOIDED' where ID = '{dtTransactionDetail.Rows[0]["ID"]}'");
+
+                string insert = GetSqlInsert(dtTransactionDetail).Replace("INSERT INTO dbo.TransactionDetail", $"INSERT INTO {merchantDb}.dbo.TransactionDetail");
+                SqlParameter[] parparms = GetCreateParameters(dtTransactionDetail);
+                for (int i = 0; i < dtTransactionDetail.Columns.Count; i++)
                 {
-                    if (Utility.GetIntFromRow("PaymentMethodID", item) == 2 &&
-                        Utility.GetStringFromRow("CreditCardTransactionType", item).Contains("Sale"))
-                    {
-                        DataTable dtTransactionDetail = new DataTable("TransactionDetail");
-                        sqlCommand.CommandText = $"select * from TransactionDetail where ID = '{item["CreditCardTransactionID"]}'";
-                        var readerMerchant = sqlCommand.ExecuteReader();
-                        dtTransactionDetail.Load(readerMerchant);
-                        readerMerchant.Close();
-
-                        if (dtTransactionDetail?.Rows.Count > 0)
-                        {
-                            sql = $"update MERCHANT.dbo.TransactionDetail set TranStatus = 'VOIDED' where ID = '{dtTransactionDetail.Rows[0]["ID"]}'";
-                            RunQueryUpdate(sqlCommand, sql);
-
-                            sql = GetSqlInsert(dtTransactionDetail);
-                            SqlParameter[] parparms = GetCreateParameters(dtTransactionDetail);
-
-                            int colCount = dtTransactionDetail.Columns.Count;
-
-                            for (int i = 0; i < colCount; i++)
-                            {
-                                if (i == 0)
-                                    parparms[i].Value = Guid.NewGuid().ToString();
-                                else if (dtTransactionDetail.Columns[i].ColumnName == "TranType")
-                                    parparms[i].Value = "VoidSale";
-                                else
-                                    parparms[i].Value = dtTransactionDetail.Rows[0][i];
-                            }
-
-                            RunQueryUpdate(sqlCommand, sql, parparms);
-
-                            if (!string.IsNullOrWhiteSpace(Utility.GetStringFromRow("BatchUnique", dtTransactionDetail.Rows[0])))
-                                UpdateBatchByBatchUnique(dtTransactionDetail.Rows[0]["BatchUnique"]);
-                        }
-                    }
+                    if (i == 0)
+                        parparms[i].Value = Guid.NewGuid().ToString();
+                    else if (dtTransactionDetail.Columns[i].ColumnName == "TranType")
+                        parparms[i].Value = "VoidSale";
+                    else
+                        parparms[i].Value = dtTransactionDetail.Rows[0][i];
                 }
+                RunQueryUpdate(sqlCommand, insert, parparms);
+                sqlCommand.Parameters.Clear();
+
+                voided.Add(Utility.GetStringFromRow("Number", dtTransactionDetail.Rows[0]));
+                string batch = Utility.GetStringFromRow("BatchUnique", dtTransactionDetail.Rows[0]);
+                if (!string.IsNullOrWhiteSpace(batch))
+                    batches.Add(batch);
             }
+            foreach (string batch in batches)
+                RecalculateBatch(sqlCommand, merchantDb, batch);
+
+            if (deletePayments && payments.Rows.Count > 0)
+                RunQueryUpdate(sqlCommand, $"delete from SaleReceiptPaymentDetails where SaleReceiptID = '{SaleReceiptID}'");
+
+            DataRow ticket = receipt.Rows[0];
+            return new TxResult
+            {
+                SaleReceiptID = SaleReceiptID,
+                SaleReceiptNumber = ticket["SaleReceiptNumber"],
+                Summary = $"Ticket #{ticket["SaleReceiptNumber"]} {ticket["TransactionStatusID"]} -> {status}" +
+                    (voided.Count > 0 ? $", voided card transaction(s) {string.Join(", ", voided)}" : "") +
+                    (deletePayments && payments.Rows.Count > 0 ? $", deleted {payments.Rows.Count} payment(s)" : ""),
+                Before = new
+                {
+                    Ticket = AuditLog.Pick(ticket, "SaleReceiptNumber", "TransactionStatusID", "ReturnCode", "TotalAmount", "PaidAmount"),
+                    Payments = payments.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "Gratuity", "CreditCardTransactionID", "CreditCardTransactionType")).ToList(),
+                },
+                After = new { Ticket = new { TransactionStatusID = status, ReturnCode = returnCode }, VoidedCardTransactions = voided, PaymentsDeleted = deletePayments ? payments.Rows.Count : 0, RecalculatedBatches = batches.ToList() },
+            };
         }
 
         private string GetSqlInsert(DataTable dt)
@@ -3225,111 +3129,2074 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>
+        /// Refunds the selected item lines of a finished ticket. Same rules as the hand-written partial refund
+        /// scripts (ITT-7927, runbook [DB-11]), generalised:
+        ///  - one transaction for POS and Merchant (same SQL instance, Merchant reached by name), so nothing is
+        ///    ever half-applied;
+        ///  - every check runs on fresh data inside that transaction before anything is written;
+        ///  - SaleReceiptOriginalInfo is stamped before the first refund, exactly like the POS refund screen;
+        ///  - lines: Status 2 / ReturnCode -113 (partial quantities are split, like the POS);
+        ///  - header, the chosen payment and the card Sale move down by the refunded amount; MerchantFee is
+        ///    re-prorated and the batch recalculated when the Sale is in an open batch;
+        ///  - before COMMIT the result is checked against the numbers read at the start; any gap rolls back.
+        /// Stops (nothing written) when the ticket is not FINISHED, a line was already refunded, the payment
+        /// carries a card surcharge (SVC fee), the payment would go negative, or the card batch is settled.
+        /// </summary>
         public void PartialRefundItems()
         {
             try
             {
-                string sql = string.Empty;
-                DataTable dtSaleReceipts = new DataTable("SaleReceipts");
-                DataTable dtSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
-                {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    sql = $"select * from SaleReceipts where SaleReceiptID = '{requestModel.SaleReceiptID}';";
-                    sqlCommand.CommandText = sql;
-                    var reader = sqlCommand.ExecuteReader();
-                    dtSaleReceipts.Load(reader);
-                    reader.Close();
-
-                    sql = $"select * from SaleReceiptPaymentDetails where SaleReceiptPaymentDetailID = '{requestModel.SaleReceiptPaymentDetailID}' ";
-                    sqlCommand.CommandText = sql;
-                    reader = sqlCommand.ExecuteReader();
-                    dtSaleReceiptPaymentDetails.Load(reader);
-                    reader.Close();
-
-                    foreach (var item in requestModel.objectValues)
-                    {
-                        sql = $"update SaleReceiptDetails set ReturnCode = '-113',Status = '2' where SaleReceiptDetailID = '{item.SaleReceiptDetailID}';";
-                        RunQueryUpdate(sqlCommand, sql);
-                    }
-
-                    DataRow[] drs = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'SaleReceiptDetailTaxDetails'", "");
-                    if (drs.Length > 0)
-                    {
-                        foreach (var item in requestModel.objectValues)
-                        {
-                            sql = $"update SaleReceiptDetailTaxDetails set ReturnCode = '-113',Status = '2' where SaleReceiptDetailID = '{item.SaleReceiptDetailID}';";
-                            RunQueryUpdate(sqlCommand, sql);
-                        }
-                    }
-
-                    if (dtSaleReceipts?.Rows.Count > 0)
-                    {
-                        decimal _TotalAmount = Utility.GetDecimalFromRow("TotalAmount", dtSaleReceipts.Rows[0]) - requestModel.TotalAmount;
-                        decimal _TaxAmount = Utility.GetDecimalFromRow("TaxAmount", dtSaleReceipts.Rows[0]) - requestModel.TaxAmount;
-
-                        sql = $"update SaleReceipts set TotalAmount = {_TotalAmount}, PaidAmount = {_TotalAmount}, TaxAmount = {_TaxAmount} where SaleReceiptID = '{requestModel.SaleReceiptID}'";
-                        RunQueryUpdate(sqlCommand, sql);
-                    }
-
-                    if (dtSaleReceiptPaymentDetails?.Rows.Count > 0)
-                    {
-                        decimal _AmountTendered = Utility.GetDecimalFromRow("AmountTendered", dtSaleReceiptPaymentDetails.Rows[0]) - requestModel.TotalAmount;
-
-                        sql = $"update SaleReceiptPaymentDetails set AmountTendered = {_AmountTendered} where SaleReceiptPaymentDetailID = '{requestModel.SaleReceiptPaymentDetailID}'";
-                        RunQueryUpdate(sqlCommand, sql);
-                    }
-                }
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.Merchant_Connection))
-                {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    foreach (DataRow item in dtSaleReceiptPaymentDetails.Rows)
-                    {
-                        if (Utility.GetIntFromRow("PaymentMethodID", item) == 2 &&
-                            Utility.GetStringFromRow("CreditCardTransactionType", item).Contains("Sale"))
-                        {
-                            DataTable dtTransactionDetail = new DataTable("TransactionDetail");
-                            sqlCommand.CommandText = $"select * from TransactionDetail where ID = '{item["CreditCardTransactionID"]}'";
-                            var readerMerchant = sqlCommand.ExecuteReader();
-                            dtTransactionDetail.Load(readerMerchant);
-                            readerMerchant.Close();
-
-                            if (dtTransactionDetail?.Rows.Count > 0)
-                            {
-                                decimal _Amount = Utility.GetDecimalFromRow("Amount", dtTransactionDetail.Rows[0]) - requestModel.TotalAmount;
-                                decimal _Total = Utility.GetDecimalFromRow("Total", dtTransactionDetail.Rows[0]) - requestModel.TotalAmount;
-
-                                sql = $"update Merchant.dbo.TransactionDetail set Amount = {_Amount}, Total = {_Total} where ID = '{item["CreditCardTransactionID"]}';";
-                                RunQueryUpdate(sqlCommand, sql);
-
-                                if (!string.IsNullOrWhiteSpace(Utility.GetStringFromRow("BatchUnique", dtTransactionDetail.Rows[0])))
-                                    UpdateBatchByBatchUnique(dtTransactionDetail.Rows[0]["BatchUnique"]);
-                            }
-                        }
-                    }
-                }
-
+                // A deadlock or a lock wait > 5 s rolls the whole refund back; it is then simply run again.
+                SqlSafety.RunWithRetry(PartialRefundItemsOnce);
                 IsSuccess = true;
-
+            }
+            catch (RefundStop stop)
+            {
+                ErrorMessage = stop.Message;
+                BLogicLogger.Error("PartialRefundItems stopped: " + stop.Message);
+            }
+            catch (Exception ex) when (SqlSafety.IsBusy(ex))
+            {
+                ErrorMessage = SqlSafety.BusyMessage;
+                BLogicLogger.Exception("PartialRefundItems gave up after retries", ex);
             }
             catch (Exception ex)
             {
-                BLogicLogger.Exception("CloseReceipt in ProcessForm", ex);
+                ErrorMessage = ex.Message;
+                BLogicLogger.Exception("PartialRefundItems in ProcessForm", ex);
             }
+            finally
+            {
+                AuditLog.EndCapture();
+            }
+        }
+
+        private void PartialRefundItemsOnce()
+        {
+            {
+                string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
+                bool hasTaxDetails = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'SaleReceiptDetailTaxDetails'", "").Length > 0;
+
+                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+                {
+                    conn.Open();
+                    SqlSafety.PrepareTransactionalSession(conn);
+                    using (SqlTransaction transaction = conn.BeginTransaction())
+                    using (SqlCommand sqlCommand = conn.CreateCommand())
+                    {
+                        sqlCommand.Transaction = transaction;
+                        AuditLog.BeginCapture();
+                        RefundCheck before = ReadRefundState(sqlCommand, merchantDb, hasTaxDetails);
+
+                        // ---- guards: nothing has been written yet --------------------------------------------
+                        DataRow receipt = before.Receipt;
+                        DataRow payment = before.Payment;
+                        if (receipt == null) throw new RefundStop("Ticket not found.");
+                        if (payment == null) throw new RefundStop("Payment not found on this ticket.");
+
+                        string status = Utility.GetStringFromRow("TransactionStatusID", receipt);
+                        if (status != "FIN")
+                            throw new RefundStop($"The ticket is {status}; only FINISHED tickets can be refunded.");
+
+                        foreach (ObjectValues item in requestModel.objectValues)
+                        {
+                            DataRow line = before.Lines.Rows.Cast<DataRow>().FirstOrDefault(r => string.Equals(r["SaleReceiptDetailID"].ToString(), item.SaleReceiptDetailID?.ToString(), StringComparison.OrdinalIgnoreCase));
+                            if (line == null || Utility.GetIntFromRow("Status", line) == 2 || !string.IsNullOrWhiteSpace(Utility.GetStringFromRow("ReturnCode", line)))
+                                throw new RefundStop("An item was already refunded or removed. Reload the ticket and try again.");
+                            if (Utility.GetDecimalFromRow("Quantity", line) != item.Quantity)
+                                throw new RefundStop("An item changed since the list was opened. Reload the ticket and try again.");
+                        }
+
+                        if (RowValue(payment, "CoinDiscountAmount") != 0 || RowValue(receipt, "CoinDiscountAmount") != 0)
+                            throw new RefundStop("This payment has a coin discount (cash rounding). Refunding it needs a manual fix - contact TruongDS.");
+                        decimal refundTotal = requestModel.TotalAmount;
+                        decimal refundTax = requestModel.TaxAmount;
+
+                        // SVC fee, cash discount and service charges worked out again for what is left, exactly like the POS
+                        // refund; null when the ticket has none. Stops (nothing written) for any setup the formulas were not
+                        // checked against, or when they do not give back what is saved on the ticket now.
+                        // Comp lines are not in the ticket total: only the charged lines give money back.
+                        decimal[] charged = ChargedRefund(before);
+                        RefundFeePlan fees = PlanRefundFees(sqlCommand, before, charged[0], charged[1]);
+                        // How much the ticket total and tax go down: the charged items, plus the service charges on them.
+                        decimal ticketDrop = fees != null ? fees.TicketDrop : charged[0];
+                        decimal taxDrop = fees != null ? fees.TaxDrop : charged[1];
+                        // Cash: AmountTendered is the cash handed over and AmountReturn the change; what the payment really paid is the difference.
+                        decimal paymentPaid = Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn");
+                        if (paymentPaid - ticketDrop < 0)
+                            throw new RefundStop($"The refund ({Utility.ConvertDecimalToMoneyString(ticketDrop)}) is more than the payment " +
+                                $"({Utility.ConvertDecimalToMoneyString(paymentPaid)}).");
+
+                        DataRow sale = before.Sale;
+                        if (before.IsCard)
+                        {
+                            if (sale == null)
+                                throw new RefundStop("The card transaction of this payment is not in the Merchant database.");
+                            if (!string.Equals(Utility.GetStringFromRow("TranStatus", sale), "ACTIVE", StringComparison.OrdinalIgnoreCase)
+                                || !string.IsNullOrWhiteSpace(Utility.GetStringFromRow("Returned", sale)))
+                                throw new RefundStop("The card transaction is voided or already returned in the Merchant database.");
+                            if (string.Equals(Utility.GetStringFromRow("BatchStatus", sale), "Closed", StringComparison.OrdinalIgnoreCase))
+                                throw new RefundStop("The card batch of this payment is already settled. Refunding it needs a manual fix - contact TruongDS.");
+                            if (Utility.GetDecimalFromRow("Amount", sale) - ticketDrop < 0)
+                                throw new RefundStop("The refund is more than the card transaction amount.");
+                        }
+
+                        // ---- 1. original totals, stamped once before the first refund (as the POS does) ----------
+                        if (receipt.Table.Columns.Contains("SaleReceiptOriginalInfo") && string.IsNullOrWhiteSpace(Utility.GetStringFromRow("SaleReceiptOriginalInfo", receipt)))
+                        {
+                            ExecuteLogged(sqlCommand, "update SaleReceipts set SaleReceiptOriginalInfo = @info where SaleReceiptID = @id and ISNULL(SaleReceiptOriginalInfo, '') = ''",
+                                new SqlParameter("@info", BuildOriginalInfo(sqlCommand, receipt)),
+                                new SqlParameter("@id", receipt["SaleReceiptID"]));
+                        }
+
+                        // ---- 2. lines --------------------------------------------------------------------------
+                        // Like the POS (RegenerateDeletedGroupIdsAndBuildDetailIdList), the refunded rows of an item group
+                        // get one new GroupID: they must never share it with rows that stay on the ticket, because the
+                        // POS sums Final* per GroupID (UpdateFinalSaleReceipt) and would copy the kept totals onto them.
+                        Dictionary<string, string> refundGroupIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (ObjectValues item in requestModel.objectValues)
+                        {
+                            DataRow line = before.Lines.Rows.Cast<DataRow>().First(r => string.Equals(r["SaleReceiptDetailID"].ToString(), item.SaleReceiptDetailID?.ToString(), StringComparison.OrdinalIgnoreCase));
+                            string oldGroupID = Utility.GetStringFromRow("GroupID", line);
+                            if (!refundGroupIds.TryGetValue(oldGroupID, out string refundGroupID))
+                                refundGroupIds[oldGroupID] = refundGroupID = Guid.NewGuid().ToString();
+
+                            if (item.IsPartialRefund)
+                            {
+                                SplitRefundedQuantity(sqlCommand, item, hasTaxDetails, refundGroupID);
+                                continue;
+                            }
+
+                            int rows = ExecuteLoggedCount(sqlCommand, "update SaleReceiptDetails set ReturnCode = -113, Status = 2, GroupID = @g where SaleReceiptDetailID = @id and Status <> 2",
+                                new SqlParameter("@g", refundGroupID),
+                                new SqlParameter("@id", item.SaleReceiptDetailID));
+                            if (rows != 1)
+                                throw new RefundStop("An item was refunded at the same time by someone else. Nothing was changed.");
+
+                            // SaleReceiptID first: it is the indexed column, so only this ticket's rows are read and locked.
+                            if (hasTaxDetails)
+                                ExecuteLogged(sqlCommand, "update SaleReceiptDetailTaxDetails set ReturnCode = -113, Status = 2 where SaleReceiptID = @sid and SaleReceiptDetailID = @id",
+                                    new SqlParameter("@sid", receipt["SaleReceiptID"]),
+                                    new SqlParameter("@id", item.SaleReceiptDetailID));
+                        }
+
+                        // ---- 3. header ------------------------------------------------------------------------
+                        decimal newTotal = Utility.GetDecimalFromRow("TotalAmount", receipt) - ticketDrop;
+                        string headerSet = "TotalAmount = @total, PaidAmount = @paid, TaxAmount = @tax";
+                        List<SqlParameter> headerParams = new List<SqlParameter>
+                        {
+                            new SqlParameter("@total", newTotal),
+                            new SqlParameter("@paid", Utility.GetDecimalFromRow("PaidAmount", receipt) - ticketDrop),
+                            new SqlParameter("@tax", Utility.GetDecimalFromRow("TaxAmount", receipt) - taxDrop),
+                            new SqlParameter("@id", receipt["SaleReceiptID"]),
+                        };
+                        if (fees != null)
+                        {
+                            foreach (var column in fees.HeaderValues())
+                            {
+                                headerSet += $", [{column.Key}] = @h_{column.Key}";
+                                headerParams.Add(new SqlParameter("@h_" + column.Key, column.Value));
+                            }
+                            if (fees.HasCharges && receipt.Table.Columns.Contains("ServiceChargeTaxCodeID"))
+                            {
+                                headerSet += ", ServiceChargeTaxCodeID = @h_scCode";
+                                headerParams.Add(new SqlParameter("@h_scCode", fees.Charges.TaxCodeID));
+                            }
+                        }
+                        ExecuteLogged(sqlCommand, $"update SaleReceipts set {headerSet} where SaleReceiptID = @id", headerParams.ToArray());
+
+                        // Service charge tax rows, replaced like SaleReceipt_New.SaveServiceChargeTaxDetails.
+                        if (fees != null && fees.HasCharges)
+                            SaveServiceChargeTaxRows(sqlCommand, receipt["SaleReceiptID"], fees.Charges);
+
+                        // ---- 4. the chosen payment -------------------------------------------------------------
+                        // Like the POS refund: AmountTendered becomes what is still paid and the change is cleared.
+                        decimal newTendered = paymentPaid - ticketDrop;
+                        // Card fee recalculated like the POS refund; the payment and the card row keep the same value.
+                        // A card fee the POS never worked out (no rate on the payment or in the store, nothing on the payment)
+                        // was set by the web host on the card row (online orders keyed in carry a share of the total there).
+                        // The POS formula would give 0: scale the host's fee with the card total instead, payment left alone.
+                        bool hostCardFee = before.IsCard && IsHostCardFee(sqlCommand, payment, sale);
+                        decimal? newFee = before.IsCard && !hostCardFee
+                            ? RefundMerchantFee(sqlCommand, payment, sale, newTendered, fees != null ? fees.SvcNew : RowValue(payment, "SVCFeeAmount"))
+                            : null;
+                        decimal? newHostFee = null;
+                        bool paymentHasFee = payment.Table.Columns.Contains("MerchantFee");
+                        string paymentSet = "AmountTendered = @a";
+                        List<SqlParameter> paymentParams = new List<SqlParameter>
+                        {
+                            new SqlParameter("@a", newTendered),
+                            new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]),
+                        };
+                        if (RowValue(payment, "AmountReturn") != 0)
+                            paymentSet += ", AmountReturn = 0";
+                        if (newFee.HasValue && paymentHasFee)
+                        {
+                            paymentSet += ", MerchantFee = @fee";
+                            paymentParams.Add(new SqlParameter("@fee", newFee.Value));
+                        }
+                        if (fees != null)
+                            foreach (var column in fees.PaymentValues())
+                            {
+                                paymentSet += $", [{column.Key}] = @p_{column.Key}";
+                                paymentParams.Add(new SqlParameter("@p_" + column.Key, column.Value));
+                            }
+                        ExecuteLogged(sqlCommand, $"update SaleReceiptPaymentDetails set {paymentSet} where SaleReceiptPaymentDetailID = @id", paymentParams.ToArray());
+
+                        // ---- 5. card Sale (Sale and PreAuth alike) + its batch ----------------------------------
+                        if (before.IsCard)
+                        {
+                            decimal oldAmount = Utility.GetDecimalFromRow("Amount", sale);
+                            decimal oldTotal = Utility.GetDecimalFromRow("Total", sale);
+                            // The card is charged the ticket plus the SVC fee: it drops with the ticket and by what the fee went down.
+                            decimal cardDrop = ticketDrop + (fees != null ? fees.SvcOld - fees.SvcNew : 0);
+                            decimal newSaleTotal = oldTotal - cardDrop;
+                            List<SqlParameter> p = new List<SqlParameter>
+                            {
+                                new SqlParameter("@amount", oldAmount - cardDrop),
+                                new SqlParameter("@total", newSaleTotal),
+                                new SqlParameter("@id", sale["ID"]),
+                            };
+                            string set = "Amount = @amount, Total = @total";
+                            Action<string, decimal> follow = (column, value) =>
+                            {
+                                if (!sale.Table.Columns.Contains(column) || sale[column] == DBNull.Value) return;
+                                set += $", [{column}] = @{column}";
+                                p.Add(new SqlParameter("@" + column, value));
+                            };
+                            if (Utility.GetDecimalFromRow("AuthorizeAmount", sale) == oldAmount)
+                                follow("AuthorizeAmount", oldAmount - cardDrop);
+                            follow("SubTotal", Utility.GetDecimalFromRow("SubTotal", sale) - (charged[0] - charged[1]));
+                            follow("TaxAmount", Utility.GetDecimalFromRow("TaxAmount", sale) - taxDrop);
+                            follow("TotalAmount", Utility.GetDecimalFromRow("TotalAmount", sale) - ticketDrop);
+                            if (newFee.HasValue)
+                                follow("MerchantFee", newFee.Value);
+                            if (hostCardFee)
+                            {
+                                newHostFee = ScaleHostCardFee(Utility.GetDecimalFromRow("MerchantFee", sale), oldTotal, newSaleTotal);
+                                follow("MerchantFee", newHostFee.Value);
+                            }
+                            if (fees != null && fees.HasCharges)
+                            {
+                                // UpdateTransactionDetailForRefund: the service charges before tax (written even when empty, like the POS).
+                                foreach (var charge in new Dictionary<string, decimal> { ["ServiceCharge"] = fees.Charges.Total, ["PartyServiceFeeAmount"] = fees.Charges.Party,
+                                    ["AreaFeeAmount"] = fees.Charges.Area, ["ServiceFee"] = fees.Charges.Service, ["AutoGratuityAmount"] = fees.Charges.Auto })
+                                {
+                                    if (!sale.Table.Columns.Contains(charge.Key)) continue;
+                                    set += $", [{charge.Key}] = @sc_{charge.Key}";
+                                    p.Add(new SqlParameter("@sc_" + charge.Key, charge.Value));
+                                }
+                            }
+                            if (fees != null)
+                            {
+                                // Same values the POS refund sends to Merchant (UpdateTransactionDetailForRefund).
+                                if (sale.Table.Columns.Contains("SVCFee"))
+                                {
+                                    set += ", SVCFee = @svcFee";
+                                    p.Add(new SqlParameter("@svcFee", fees.SvcNew));
+                                }
+                                if (sale.Table.Columns.Contains("SVCFeeTaxAmount"))
+                                {
+                                    set += ", SVCFeeTaxAmount = @svcFeeTax";
+                                    p.Add(new SqlParameter("@svcFeeTax", fees.SvcTaxNew));
+                                }
+                                string info = sale.Table.Columns.Contains("CreditCardInfo") ? Utility.GetStringFromRow("CreditCardInfo", sale) : null;
+                                string newInfo = WithCardInfoFees(info, fees.SvcNew, fees.SvcTaxNew);
+                                if (newInfo != null)
+                                {
+                                    set += ", CreditCardInfo = @cardInfo";
+                                    p.Add(new SqlParameter("@cardInfo", newInfo));
+                                }
+                            }
+
+                            ExecuteLogged(sqlCommand, $"update {merchantDb}.dbo.TransactionDetail set {set} where ID = @id", p.ToArray());
+
+                            string batchUnique = Utility.GetStringFromRow("BatchUnique", sale);
+                            if (!string.IsNullOrWhiteSpace(batchUnique))
+                                RecalculateBatch(sqlCommand, merchantDb, batchUnique);
+                        }
+
+                        // ---- 5b. card fee shared out again over the items left (POS AddOrUpdateItemMerchantFeeDetails) ----
+                        List<string> breakdownGaps = RebuildMerchantFeeBreakdown(sqlCommand, receipt["SaleReceiptID"], hasTaxDetails);
+
+                        // ---- 6. check the result against what was read at the start ------------------------------
+                        RefundCheck after = ReadRefundState(sqlCommand, merchantDb, hasTaxDetails);
+                        List<string> gaps = new List<string>(breakdownGaps);
+                        Action<string, decimal, decimal> expect = (what, actual, expected) =>
+                        {
+                            if (Math.Abs(actual - expected) > 0.005m) gaps.Add($"{what}: {actual:0.00} (expected {expected:0.00})");
+                        };
+                        expect("Ticket total", Utility.GetDecimalFromRow("TotalAmount", after.Receipt), Utility.GetDecimalFromRow("TotalAmount", receipt) - ticketDrop);
+                        expect("Ticket tax", Utility.GetDecimalFromRow("TaxAmount", after.Receipt), Utility.GetDecimalFromRow("TaxAmount", receipt) - taxDrop);
+                        expect("Ticket paid", Utility.GetDecimalFromRow("PaidAmount", after.Receipt), Utility.GetDecimalFromRow("PaidAmount", receipt) - ticketDrop);
+                        if (fees != null && fees.HasCharges)
+                        {
+                            // Ticket = kept lines + service charges + their tax, as the POS builds it.
+                            expect("Ticket total = kept lines + service charges", Utility.GetDecimalFromRow("TotalAmount", after.Receipt), after.ChargedLinesTotal + fees.Charges.Total + fees.Charges.Tax);
+                            expect("Ticket tax = kept lines tax + service charge tax", Utility.GetDecimalFromRow("TaxAmount", after.Receipt), after.ChargedLinesTax + fees.Charges.Tax);
+                        }
+                        expect("Kept lines (price + tax)", after.ActiveLinesTotal, before.ActiveLinesTotal - refundTotal);
+                        expect("Kept lines tax", after.ActiveLinesTax, before.ActiveLinesTax - refundTax);
+                        if (hasTaxDetails && before.ActiveTaxRowsTotal == before.ActiveLinesTax)
+                            expect("Kept tax rows = kept lines tax", after.ActiveTaxRowsTotal, after.ActiveLinesTax);
+                        decimal paidAfter = Utility.GetDecimalFromRow("AmountTendered", after.Payment) - RowValue(after.Payment, "AmountReturn");
+                        expect("Payment", paidAfter, paymentPaid - ticketDrop);
+                        expect("Payment change", RowValue(after.Payment, "AmountReturn"), 0);
+                        decimal feeDrop = fees != null ? fees.SvcOld - fees.SvcNew : 0;
+                        if (fees != null)
+                        {
+                            foreach (var column in fees.HeaderValues())
+                                expect("Ticket " + column.Key, RowValue(after.Receipt, column.Key), column.Value);
+                            foreach (var column in fees.PaymentValues())
+                                expect("Payment " + column.Key, RowValue(after.Payment, column.Key), column.Value);
+                            // The saved ticket must come out of the POS formula again, as it did before the refund.
+                            decimal[] again = fees.Rules.For(Utility.GetDecimalFromRow("TotalAmount", after.Receipt), Utility.GetDecimalFromRow("TaxAmount", after.Receipt));
+                            expect("Ticket SVC fee = POS formula", RowValue(after.Receipt, "SVCFeeAmount"), again[0]);
+                            expect("Ticket cash discount = POS formula", RowValue(after.Receipt, "CashDiscountAmount"), again[2]);
+                            if (fees.HasCharges && after.Receipt.Table.Columns.Contains("ServiceChargeTaxCodeID")
+                                && (Utility.GetStringFromRow("ServiceChargeTaxCodeID", after.Receipt) ?? "").Trim() != fees.Charges.TaxCodeID)
+                                gaps.Add($"Ticket ServiceChargeTaxCodeID: {Utility.GetStringFromRow("ServiceChargeTaxCodeID", after.Receipt)} (expected {fees.Charges.TaxCodeID})");
+                        }
+                        if (before.IsCard)
+                        {
+                            expect("Card amount", Utility.GetDecimalFromRow("Amount", after.Sale), Utility.GetDecimalFromRow("Amount", sale) - ticketDrop - feeDrop);
+                            expect("Card total", Utility.GetDecimalFromRow("Total", after.Sale), Utility.GetDecimalFromRow("Total", sale) - ticketDrop - feeDrop);
+                            if (fees != null && after.Sale.Table.Columns.Contains("SVCFee"))
+                                expect("Card SVC fee = payment SVC fee", RowValue(after.Sale, "SVCFee"), RowValue(after.Payment, "SVCFeeAmount"));
+                            // The e-receipt pairs the POS payment with the card row: keep that link exactly as it was
+                            // (card amount = payment + SVC fee, so it moves with the fee).
+                            decimal linkBefore = Utility.GetDecimalFromRow("Amount", sale) - paymentPaid;
+                            decimal linkAfter = Utility.GetDecimalFromRow("Amount", after.Sale) - paidAfter;
+                            expect("Card amount - payment", linkAfter, linkBefore - feeDrop);
+                            if (newFee.HasValue && paymentHasFee)
+                            {
+                                expect("Payment merchant fee", Utility.GetDecimalFromRow("MerchantFee", after.Payment), newFee.Value);
+                                if (after.Sale.Table.Columns.Contains("MerchantFee") && after.Sale["MerchantFee"] != DBNull.Value)
+                                    expect("Card merchant fee = payment merchant fee", Utility.GetDecimalFromRow("MerchantFee", after.Sale), Utility.GetDecimalFromRow("MerchantFee", after.Payment));
+                            }
+                            if (newHostFee.HasValue)
+                            {
+                                expect("Card merchant fee (set by the web host, scaled with the total)", Utility.GetDecimalFromRow("MerchantFee", after.Sale), newHostFee.Value);
+                                expect("Payment merchant fee (the POS has none)", RowValue(after.Payment, "MerchantFee"), 0);
+                            }
+                        }
+                        foreach (var regrouped in refundGroupIds)
+                        {
+                            // Refunded rows never share a GroupID with rows that stay on the ticket.
+                            int mixed = after.Lines.Rows.Cast<DataRow>().Count(r => Utility.GetStringFromRow("GroupID", r) == regrouped.Value && Utility.GetIntFromRow("Status", r) != 2);
+                            if (mixed > 0)
+                                gaps.Add($"{mixed} kept line(s) ended up in the refunded group {regrouped.Value}");
+                        }
+                        if (gaps.Count > 0)
+                            throw new RefundStop("The refund did not add up, nothing was changed:" + Environment.NewLine + string.Join(Environment.NewLine, gaps));
+
+                        // ---- 7. audit row, in the same transaction as the refund -----------------------------------
+                        HashSet<string> groups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        List<string> refunded = new List<string>();
+                        foreach (ObjectValues item in requestModel.objectValues)
+                        {
+                            DataRow line = before.Lines.Rows.Cast<DataRow>().First(r => string.Equals(r["SaleReceiptDetailID"].ToString(), item.SaleReceiptDetailID?.ToString(), StringComparison.OrdinalIgnoreCase));
+                            string oldGroupID = Utility.GetStringFromRow("GroupID", line);
+                            groups.Add(oldGroupID);
+                            groups.Add(refundGroupIds[oldGroupID]);
+                            refunded.Add($"{Utility.GetStringFromRow("Description", line)} x{item.RefundQuantity:0.##}" + (item.IsPartialRefund ? $" of {item.Quantity:0.##}" : ""));
+                        }
+                        Func<RefundCheck, object> snapshot = s => new
+                        {
+                            Ticket = AuditLog.Pick(s.Receipt, "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "TaxAmount", "PaidAmount", "SaleReceiptOriginalInfo",
+                                "SVCFeeAmount", "SVCFeeTaxAmount", "SVCFeePaidAmount", "SVCFeeTaxPaidAmount", "CashDiscountAmount", "CashDiscountTaxAmount", "CashDiscountPaidAmount", "CashDiscountTaxPaidAmount",
+                                "SalesOrderFee", "PartyServiceFeeAmount", "PartyServiceFeeTaxAmount", "AreaFeeAmount", "AreaFeeTaxAmount", "ServiceFee", "ServiceFeeTaxAmount",
+                                "ServiceChargeTaxAmount", "ServiceChargeTaxCodeID", "ServiceChargeTaxRate"),
+                            Payment = AuditLog.Pick(s.Payment, "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "AmountReturn", "MerchantFee", "CreditCardTransactionID", "CreditCardTransactionType",
+                                "SVCFeeAmount", "SVCFeeTaxAmount", "CashDiscountAmount", "CashDiscountTaxAmount", "TaxAmountByPaymentModeTaxCustomFee", "IsCalculateTaxCustomFee",
+                                "PaidServiceFee", "PartyServiceFeeAmount", "AreaFeeAmount", "ServiceFee", "SVCFeeForServiceCharge", "MerchantFeeForPartyServiceFeeAmount",
+                                "MerchantFeeForAreaFeeAmount", "MerchantFeeForServiceFee"),
+                            CardTransaction = s.IsCard ? AuditLog.Pick(s.Sale, "ID", "Number", "TranType", "Amount", "Total", "AuthorizeAmount", "SubTotal", "TaxAmount", "TotalAmount", "MerchantFee", "SVCFee", "SVCFeeTaxAmount",
+                                "ServiceCharge", "PartyServiceFeeAmount", "AreaFeeAmount", "ServiceFee", "BatchUnique", "BatchTotal") : null,
+                            Lines = s.Lines.Rows.Cast<DataRow>().Where(r => groups.Contains(Utility.GetStringFromRow("GroupID", r)))
+                                .Select(r => AuditLog.Pick(r, "SaleReceiptDetailID", "Description", "Quantity", "ExtendedPrice", "TaxAmount", "Status", "ReturnCode")).ToList(),
+                        };
+                        string summary = $"Refunded {string.Join(", ", refunded)}: {Utility.ConvertDecimalToMoneyString(refundTotal)} (tax {Utility.ConvertDecimalToMoneyString(refundTax)}) " +
+                            $"from payment {payment["SaleReceiptPaymentDetailID"]}" + (before.IsCard ? $", card transaction {Utility.GetStringFromRow("Number", sale)}" : "") +
+                            (fees != null ? $"; ticket {Utility.ConvertDecimalToMoneyString(fees.TotalOld)} -> {Utility.ConvertDecimalToMoneyString(fees.TotalNew)}" : "") +
+                            (fees != null && fees.HasCardFees ? $"; SVC fee {Utility.ConvertDecimalToMoneyString(fees.SvcOld)} -> {Utility.ConvertDecimalToMoneyString(fees.SvcNew)}, " +
+                                $"cash discount {Utility.ConvertDecimalToMoneyString(fees.CdOld)} -> {Utility.ConvertDecimalToMoneyString(fees.CdNew)}" : "") +
+                            (fees != null && fees.HasCharges ? $"; service charges now {Utility.ConvertDecimalToMoneyString(fees.Charges.Total)} + tax {Utility.ConvertDecimalToMoneyString(fees.Charges.Tax)}" : "") +
+                            (newHostFee.HasValue ? $"; card merchant fee set by the web host {Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("MerchantFee", sale))} -> " +
+                                $"{Utility.ConvertDecimalToMoneyString(newHostFee.Value)} (scaled with the card total)" : "");
+                        AuditLog.Write(sqlCommand, "Refund items", receipt["SaleReceiptID"], receipt["SaleReceiptNumber"], summary,
+                            snapshot(before), snapshot(after), AuditLog.EndCapture());
+
+                        transaction.Commit();
+                    }
+                }
+            }
+        }
+
+        /// <summary>What a transactional action reports for its audit row.</summary>
+        private sealed class TxResult
+        {
+            public object SaleReceiptID;
+            public object SaleReceiptNumber;
+            public string Summary;
+            public object Before;
+            public object After;
+        }
+
+        /// <summary>
+        /// Runs one user action as ONE transaction on ONE POS connection: the Merchant database is reached by name
+        /// (<paramref name="body"/> gets the quoted name), so POS and Merchant changes are saved together or not at
+        /// all. The body must use only the given command (never open its own connection) and may return null to stop
+        /// without saving (set ErrorMessage first). Adds the audit row, commits, and retries on deadlock / lock timeout.
+        /// </summary>
+        private void RunTicketTransaction(string action, Func<SqlCommand, string, TxResult> body)
+        {
+            try
+            {
+                bool saved = false;
+                SqlSafety.RunWithRetry(() =>
+                {
+                    saved = false;
+                    string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
+                    using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+                    {
+                        conn.Open();
+                        SqlSafety.PrepareTransactionalSession(conn);
+                        using (SqlTransaction transaction = conn.BeginTransaction())
+                        using (SqlCommand cmd = conn.CreateCommand())
+                        {
+                            cmd.Transaction = transaction;
+                            cmd.CommandType = CommandType.Text;
+                            AuditLog.BeginCapture();
+
+                            TxResult result = body(cmd, merchantDb);
+                            if (result == null)
+                            {
+                                AuditLog.EndCapture();
+                                return; // nothing saved: the transaction is rolled back on dispose
+                            }
+
+                            AuditLog.Write(cmd, action, result.SaleReceiptID, result.SaleReceiptNumber, result.Summary, result.Before, result.After, AuditLog.EndCapture());
+                            transaction.Commit();
+                            saved = true;
+                        }
+                    }
+                });
+                IsSuccess = saved;
+            }
+            catch (Exception ex) when (SqlSafety.IsBusy(ex))
+            {
+                ErrorMessage = SqlSafety.BusyMessage;
+                BLogicLogger.Exception(action + " gave up after retries", ex);
+            }
+            catch (Exception ex)
+            {
+                if (string.IsNullOrWhiteSpace(ErrorMessage))
+                    ErrorMessage = $"{action} failed, nothing was changed.{Environment.NewLine}{ex.Message}";
+                BLogicLogger.Exception(action + " in ProcessForm", ex);
+            }
+            finally
+            {
+                AuditLog.EndCapture();
+            }
+        }
+
+        /// <summary>Service charge fields of the ticket, its payment and card transaction, for the audit row.</summary>
+        private object ServiceChargeSnapshot(SqlCommand cmd, string merchantDb)
+        {
+            string id = requestModel.serviceChargesValues.SaleReceiptID;
+            DataRow receipt = Query(cmd, $"select * from SaleReceipts where SaleReceiptID = '{id}'").Rows.Cast<DataRow>().FirstOrDefault();
+            DataRow payment = Query(cmd, $"select * from SaleReceiptPaymentDetails where SaleReceiptID = '{id}'").Rows.Cast<DataRow>().FirstOrDefault();
+            string card = payment == null ? "" : Utility.GetStringFromRow("CreditCardTransactionID", payment);
+            DataRow sale = string.IsNullOrWhiteSpace(card) ? null
+                : Query(cmd, $"select * from {merchantDb}.dbo.TransactionDetail where ID = '{card}'").Rows.Cast<DataRow>().FirstOrDefault();
+            return new
+            {
+                Ticket = AuditLog.Pick(receipt, "SaleReceiptNumber", "TotalAmount", "PaidAmount", "TaxAmount", "SalesOrderFee", "ServiceChargeTaxAmount",
+                    "PartyServiceFeeAmount", "PartyServiceFeeTaxAmount", "AreaFeeAmount", "AreaFeeTaxAmount", "AutoGratuityAmount", "AutoGratuityTaxAmount", "ServiceFee", "ServiceFeeTaxAmount"),
+                Payment = AuditLog.Pick(payment, "SaleReceiptPaymentDetailID", "AmountTendered", "PaidServiceFee", "PartyServiceFeeAmount", "PartyServiceFeeTaxAmount",
+                    "SVCFeeForServiceCharge", "SVCFeeForPartyServiceFeeAmount", "MerchantFee", "MerchantFeeForPartyServiceFeeAmount"),
+                CardTransaction = AuditLog.Pick(sale, "ID", "Number", "Amount", "AuthorizeAmount", "Total", "SVCFee", "MerchantFee", "TaxAmount", "TotalAmount", "BatchUnique", "BatchTotal"),
+            };
+        }
+
+        /// <summary>Rows of a query run on the transaction's command (POS or "[Merchant].dbo." names).</summary>
+        private static DataTable Query(SqlCommand cmd, string sql)
+        {
+            DataTable table = new DataTable();
+            cmd.Parameters.Clear();
+            cmd.CommandText = sql;
+            using (SqlDataReader reader = cmd.ExecuteReader())
+                table.Load(reader);
+            return table;
+        }
+
+        /// <summary>A refund rule was not met; the message is shown to the user as is.</summary>
+        private sealed class RefundStop : Exception
+        {
+            public RefundStop(string message) : base(message) { }
+        }
+
+        /// <summary>Snapshot of everything a refund touches, read inside the refund transaction.</summary>
+        private sealed class RefundCheck
+        {
+            public DataRow Receipt;
+            public DataRow Payment;
+            public DataRow Sale;
+            public DataTable Lines;
+            public bool IsCard;
+            public decimal ActiveLinesTotal;
+            public decimal ActiveLinesTax;
+            public decimal ActiveTaxRowsTotal;
+            /// <summary>Kept lines that are charged (not comp): what the ticket total is made of.</summary>
+            public decimal ChargedLinesTotal;
+            public decimal ChargedLinesTax;
+        }
+
+        private static bool IsComp(DataRow line)
+        {
+            return line.Table.Columns.Contains("IsCompItem") && line["IsCompItem"] != DBNull.Value && Convert.ToBoolean(line["IsCompItem"]);
+        }
+
+        /// <summary>
+        /// The money part of the refund: a comp line keeps its price on the row but is not in the ticket total
+        /// (the POS leaves it out of TotalAmount), so refunding it gives no money back.
+        /// </summary>
+        private decimal[] ChargedRefund(RefundCheck before)
+        {
+            decimal total = 0, tax = 0;
+            foreach (ObjectValues item in requestModel.objectValues)
+            {
+                DataRow line = before.Lines.Rows.Cast<DataRow>().FirstOrDefault(r => string.Equals(r["SaleReceiptDetailID"].ToString(), item.SaleReceiptDetailID?.ToString(), StringComparison.OrdinalIgnoreCase));
+                if (line != null && IsComp(line))
+                    continue;
+                total += item.RefundExtendedPrice + item.RefundTaxAmount;
+                tax += item.RefundTaxAmount;
+            }
+            return new[] { total, tax };
+        }
+
+        private RefundCheck ReadRefundState(SqlCommand sqlCommand, string merchantDb, bool hasTaxDetails)
+        {
+            RefundCheck state = new RefundCheck();
+            // UPDLOCK: the rows stay ours until COMMIT, so nobody can refund the same lines in between.
+            DataTable receipt = LoadRows(sqlCommand, "select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", requestModel.SaleReceiptID);
+            state.Receipt = receipt.Rows.Count > 0 ? receipt.Rows[0] : null;
+
+            DataTable payment = LoadRows(sqlCommand, "select * from SaleReceiptPaymentDetails with (UPDLOCK, ROWLOCK) where SaleReceiptPaymentDetailID = @id", requestModel.SaleReceiptPaymentDetailID);
+            state.Payment = payment.Rows.Count > 0 && string.Equals(payment.Rows[0]["SaleReceiptID"].ToString(), requestModel.SaleReceiptID, StringComparison.OrdinalIgnoreCase)
+                ? payment.Rows[0] : null;
+
+            state.Lines = LoadRows(sqlCommand, "select * from SaleReceiptDetails with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", requestModel.SaleReceiptID);
+            foreach (DataRow line in state.Lines.Rows)
+            {
+                if (Utility.GetIntFromRow("Status", line) == 2) continue;
+                state.ActiveLinesTotal += Utility.GetDecimalFromRow("ExtendedPrice", line) + Utility.GetDecimalFromRow("TaxAmount", line);
+                state.ActiveLinesTax += Utility.GetDecimalFromRow("TaxAmount", line);
+                if (IsComp(line)) continue;
+                state.ChargedLinesTotal += Utility.GetDecimalFromRow("ExtendedPrice", line) + Utility.GetDecimalFromRow("TaxAmount", line);
+                state.ChargedLinesTax += Utility.GetDecimalFromRow("TaxAmount", line);
+            }
+
+            if (hasTaxDetails)
+            {
+                DataTable tax = LoadRows(sqlCommand, "select TaxAmount, Status from SaleReceiptDetailTaxDetails where SaleReceiptID = @id", requestModel.SaleReceiptID);
+                foreach (DataRow row in tax.Rows)
+                    if (Utility.GetIntFromRow("Status", row) != 2)
+                        state.ActiveTaxRowsTotal += Utility.GetDecimalFromRow("TaxAmount", row);
+            }
+
+            string cardID = state.Payment == null ? "" : Utility.GetStringFromRow("CreditCardTransactionID", state.Payment);
+            state.IsCard = state.Payment != null && Utility.GetIntFromRow("PaymentMethodID", state.Payment) == 2 && !string.IsNullOrWhiteSpace(cardID);
+            if (state.IsCard)
+            {
+                DataTable sale = LoadRows(sqlCommand, $"select * from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where ID = @id", cardID);
+                state.Sale = sale.Rows.Count > 0 ? sale.Rows[0] : null;
+            }
+            return state;
+        }
+
+        /// <summary>
+        /// Card fee after the refund, worked out like the POS refund (RedistributeRefundPaymentsForSelectedPayment →
+        /// Configuration.CalculateMerchantFee): round((AmountTendered + SVCFeeAmount + Gratuity) × MerchantFeePercent / 100, 2),
+        /// 0 when that amount is 0 or less; the store rate (CreditCardConfigValue.MerchantFee) when the payment has no percent.
+        /// Null (fees left alone) when neither the payment nor the card row carries a fee, so a fee is never invented.
+        /// </summary>
+        /// <summary>
+        /// The POS shares the card fee out over the items again after a refund (SaleReceipt_New.AddOrUpdateItemMerchantFeeDetails,
+        /// PS-2528). Same allocation here, inside the refund transaction: the ticket's three breakdown tables are cleared and each
+        /// payment's item + tax fee is split by ExtendedPrice / TaxAmount of the lines still on the ticket, the rounding cent going
+        /// to the last line by Range. Returns what did not add up. Nothing is done on databases without the breakdown tables.
+        /// </summary>
+        private static List<string> RebuildMerchantFeeBreakdown(SqlCommand cmd, object saleReceiptID, bool hasTaxDetails)
+        {
+            List<string> gaps = new List<string>();
+            cmd.Parameters.Clear();
+            cmd.CommandText = "select case when object_id('SaleReceiptDetailMerchantFeeDetails') is not null and object_id('SaleReceiptDetailTaxMerchantFeeDetails') is not null " +
+                "and object_id('SaleReceiptDetailCustomFeeMerchantFeeDetails') is not null then 1 else 0 end";
+            if (Convert.ToInt32(cmd.ExecuteScalar()) != 1)
+                return gaps;
+
+            DataTable payments = LoadRows(cmd, "select * from SaleReceiptPaymentDetails where SaleReceiptID = @id", saleReceiptID);
+            DataTable items = LoadRows(cmd, "select SaleReceiptDetailID, ItemID, ISNULL(ExtendedPrice, 0) ExtendedPrice, [Range] from SaleReceiptDetails " +
+                "where SaleReceiptID = @id and Status not in (2, 98) and ISNULL(ExtendedPrice, 0) <> 0", saleReceiptID);
+            DataTable taxes = hasTaxDetails
+                ? LoadRows(cmd, "select SaleReceiptDetailTaxDetailID, SaleReceiptDetailID, ItemID, TaxCodeID, ISNULL(TaxRate, 0) TaxRate, ISNULL(TaxAmount, 0) TaxAmount, [Range] " +
+                    "from SaleReceiptDetailTaxDetails where SaleReceiptID = @id and Status not in (2, 98) and ISNULL(TaxAmount, 0) <> 0", saleReceiptID)
+                : new DataTable();
+
+            decimal netExt = items.Rows.Cast<DataRow>().Sum(r => Utility.GetDecimalFromRow("ExtendedPrice", r));
+            decimal netTax = taxes.Rows.Cast<DataRow>().Sum(r => Utility.GetDecimalFromRow("TaxAmount", r));
+            int baseSign = netExt + netTax < 0 ? -1 : 1;
+            decimal totalExt = netExt * baseSign;
+            decimal totalTax = netTax * baseSign;
+            decimal totalBase = totalExt + totalTax;
+
+            List<string> itemValues = new List<string>(), taxValues = new List<string>(), customValues = new List<string>();
+            Dictionary<long, decimal> expected = new Dictionary<long, decimal>();
+            foreach (DataRow pr in payments.Rows)
+            {
+                decimal budget = RowValue(pr, "MerchantFee") - RowValue(pr, "MerchantFeeForTip") - RowValue(pr, "MerchantFeeForServiceFee")
+                    - RowValue(pr, "MerchantFeeForAreaFeeAmount") - RowValue(pr, "MerchantFeeForPartyServiceFeeAmount") - RowValue(pr, "MerchantFeeForAutoGratuityAmount")
+                    - RowValue(pr, "MerchantFeeForServiceFeeTaxAmount") - RowValue(pr, "MerchantFeeForAreaFeeTaxAmount")
+                    - RowValue(pr, "MerchantFeeForPartyServiceFeeTaxAmount") - RowValue(pr, "MerchantFeeForAutoGratuityTaxAmount");
+                if (budget <= 0)
+                    continue;
+
+                long pid = Convert.ToInt64(pr["SaleReceiptPaymentDetailID"]);
+                decimal rate = RowValue(pr, "MerchantFeePercent");
+
+                decimal customBaseSigned = RowValue(pr, "SVCFeeAmount") - RowValue(pr, "SVCFeeForServiceCharge");
+                decimal customBase = Math.Max(customBaseSigned * baseSign, 0);
+                decimal customFee = 0;
+                if (customBase > 0 && totalBase + customBase > 0)
+                    customFee = Math.Min(PosRoundUp(budget * customBase / (totalBase + customBase)), budget);
+                if (customFee != 0)
+                    customValues.Add($"(NEWID(), @id, {pid}, {Inv(customBaseSigned)}, {Inv(customFee * baseSign)}, {Inv(rate)}, GETDATE())");
+
+                decimal forItemTax = budget - customFee;
+                decimal shared = customFee;
+                if (totalBase > 0 && forItemTax > 0)
+                {
+                    decimal itemBudget, taxBudget;
+                    if (totalExt <= 0) { itemBudget = 0; taxBudget = forItemTax; }
+                    else if (totalTax <= 0) { itemBudget = forItemTax; taxBudget = 0; }
+                    else
+                    {
+                        itemBudget = Math.Min(PosRoundUp(forItemTax * totalExt / totalBase), forItemTax);
+                        taxBudget = forItemTax - itemBudget;
+                    }
+
+                    decimal[] itemFees = SplitFee(items, "ExtendedPrice", totalExt, itemBudget, baseSign);
+                    for (int i = 0; i < itemFees.Length; i++)
+                    {
+                        if (itemFees[i] == 0) continue;
+                        DataRow r = items.Rows[i];
+                        itemValues.Add($"(NEWID(), @id, '{r["SaleReceiptDetailID"]}', {pid}, {GuidOrNull(r["ItemID"])}, {Inv(Utility.GetDecimalFromRow("ExtendedPrice", r))}, " +
+                            $"{Inv(itemFees[i] * baseSign)}, {Inv(rate)}, GETDATE())");
+                    }
+
+                    decimal[] taxFees = SplitFee(taxes, "TaxAmount", totalTax, taxBudget, baseSign);
+                    for (int i = 0; i < taxFees.Length; i++)
+                    {
+                        if (taxFees[i] == 0) continue;
+                        DataRow r = taxes.Rows[i];
+                        string taxCode = Utility.GetStringFromRow("TaxCodeID", r);
+                        taxValues.Add($"(NEWID(), @id, '{r["SaleReceiptDetailID"]}', '{r["SaleReceiptDetailTaxDetailID"]}', {pid}, {GuidOrNull(r["ItemID"])}, " +
+                            $"{(string.IsNullOrEmpty(taxCode) ? "NULL" : "'" + taxCode.Replace("'", "''") + "'")}, {Inv(Utility.GetDecimalFromRow("TaxRate", r))}, " +
+                            $"{Inv(Utility.GetDecimalFromRow("TaxAmount", r))}, {Inv(taxFees[i] * baseSign)}, {Inv(rate)}, GETDATE())");
+                    }
+                    shared += itemFees.Sum() + taxFees.Sum();
+                }
+                expected[pid] = shared * baseSign;
+            }
+
+            string sql = "delete from SaleReceiptDetailMerchantFeeDetails where SaleReceiptID = @id; " +
+                "delete from SaleReceiptDetailTaxMerchantFeeDetails where SaleReceiptID = @id; " +
+                "delete from SaleReceiptDetailCustomFeeMerchantFeeDetails where SaleReceiptID = @id; " +
+                InsertBatch("SaleReceiptDetailMerchantFeeDetails",
+                    "ID, SaleReceiptID, SaleReceiptDetailID, SaleReceiptPaymentDetailID, ItemID, BaseAmount, MerchantFeeForItem, MerchantFeeRate, CreatedDate", itemValues) +
+                InsertBatch("SaleReceiptDetailTaxMerchantFeeDetails",
+                    "ID, SaleReceiptID, SaleReceiptDetailID, SaleReceiptDetailTaxDetailID, SaleReceiptPaymentDetailID, ItemID, TaxCodeID, TaxRate, BaseAmount, MerchantFeeForTax, MerchantFeeRate, CreatedDate", taxValues) +
+                InsertBatch("SaleReceiptDetailCustomFeeMerchantFeeDetails",
+                    "ID, SaleReceiptID, SaleReceiptPaymentDetailID, BaseAmount, MerchantFeeForCustomFee, MerchantFeeRate, CreatedDate", customValues);
+            ExecuteLogged(cmd, sql, new SqlParameter("@id", saleReceiptID));
+
+            // What was written must share out exactly the fee of each payment.
+            DataTable written = LoadRows(cmd, "select SaleReceiptPaymentDetailID pid, sum(fee) fee from (" +
+                "select SaleReceiptPaymentDetailID, MerchantFeeForItem fee from SaleReceiptDetailMerchantFeeDetails where SaleReceiptID = @id union all " +
+                "select SaleReceiptPaymentDetailID, MerchantFeeForTax from SaleReceiptDetailTaxMerchantFeeDetails where SaleReceiptID = @id union all " +
+                "select SaleReceiptPaymentDetailID, MerchantFeeForCustomFee from SaleReceiptDetailCustomFeeMerchantFeeDetails where SaleReceiptID = @id) x " +
+                "group by SaleReceiptPaymentDetailID", saleReceiptID);
+            foreach (var payment in expected)
+            {
+                decimal actual = written.Rows.Cast<DataRow>().Where(r => Convert.ToInt64(r["pid"]) == payment.Key).Sum(r => Utility.GetDecimalFromRow("fee", r));
+                if (Math.Abs(actual - payment.Value) > 0.005m)
+                    gaps.Add($"Merchant fee per item of payment {payment.Key}: {actual:0.00} (expected {payment.Value:0.00})");
+            }
+            return gaps;
+        }
+
+        /// <summary>One payment's budget shared by weight (POS AppendItem/TaxMerchantFeeInserts + ApplyRemainderByRange).</summary>
+        private static decimal[] SplitFee(DataTable rows, string weightColumn, decimal total, decimal budget, int baseSign)
+        {
+            int n = rows.Rows.Count;
+            decimal[] fees = new decimal[n];
+            if (n == 0 || total <= 0 || budget == 0)
+                return fees;
+
+            int[] ranges = new int[n];
+            decimal used = 0;
+            for (int i = 0; i < n; i++)
+            {
+                DataRow r = rows.Rows[i];
+                fees[i] = PosRoundUp(budget * Utility.GetDecimalFromRow(weightColumn, r) * baseSign / total);
+                ranges[i] = r.Table.Columns.Contains("Range") && !r.IsNull("Range") ? Convert.ToInt32(r["Range"]) : int.MinValue;
+                used += fees[i];
+            }
+
+            decimal remainder = budget - used;
+            if (remainder == 0)
+                return fees;
+            List<int> order = Enumerable.Range(0, n).OrderByDescending(i => fees[i] > 0).ThenByDescending(i => ranges[i]).ToList();
+            if (remainder > 0)
+            {
+                fees[order[0]] += remainder;
+                return fees;
+            }
+            foreach (int i in order)
+            {
+                if (remainder == 0 || fees[i] <= 0) break;
+                decimal take = Math.Min(fees[i], -remainder);
+                fees[i] -= take;
+                remainder += take;
+            }
+            if (remainder != 0)
+                fees[order[0]] += remainder;
+            return fees;
+        }
+
+        /// <summary>Utility.RoundUp of the POS: 2 decimals, a half cent or more goes up (away from zero).</summary>
+        private static decimal PosRoundUp(decimal value)
+        {
+            decimal size = Math.Abs(value);
+            decimal rounded = Math.Round(size, 2);
+            if (rounded < size && size - rounded >= 0.005m)
+                rounded += 0.01m;
+            return value < 0 ? -rounded : rounded;
+        }
+
+        private static string Inv(decimal d) => d.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        private static string GuidOrNull(object value) => value == null || value == DBNull.Value || string.IsNullOrEmpty(value.ToString()) ? "NULL" : "'" + value + "'";
+
+        private static string InsertBatch(string table, string columns, List<string> rows)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int i = 0; i < rows.Count; i += 500)
+                sb.Append($"insert into {table} ({columns}) values ").Append(string.Join(",", rows.Skip(i).Take(500))).Append("; ");
+            return sb.ToString();
+        }
+
+        /// <summary>Ticket service charges the POS recalculates on a refund (amounts and their tax).</summary>
+        private static readonly string[] ServiceChargeColumns = { "ServiceFee", "ServiceFeeTaxAmount", "ServiceChargeTaxAmount",
+            "PartyServiceFeeAmount", "PartyServiceFeeTaxAmount", "AreaFeeAmount", "AreaFeeTaxAmount",
+            "AutoGratuityAmount", "AutoGratuityTaxAmount", "ExtraFeeAmount", "ExtraFeeTaxAmount", "SalesOrderFee" };
+
+        /// <summary>A column that older databases may not have (0 when missing or NULL).</summary>
+        private static decimal RowValue(DataRow row, string column)
+        {
+            return row != null && row.Table.Columns.Contains(column) ? Utility.GetDecimalFromRow(column, row) : 0;
+        }
+
+        /// <summary>
+        /// The POS SVC fee / cash discount formula, for the one setup it was checked against on real POS refunds:
+        /// percent type (CreditCardConfigValue.SVCFeeType = 1), tax not included in the fee, no surcharge, no dual price.
+        /// Same steps and rounding as Utility.CalculateSVCFeeAmount / CalculateCashDiscountAmount called from
+        /// SaleWorkItem.UpdateTotalSale with one payment. All zero when the ticket had neither (Utility.IsCredit false).
+        /// </summary>
+        private sealed class CardFeeRules
+        {
+            public decimal SvcPercent, CashPercent, TaxRate;
+            public bool ApplyTax;
+
+            /// <summary>{ SVC fee incl. its tax, its tax, cash discount incl. its tax, its tax } for a ticket total and tax.</summary>
+            public decimal[] For(decimal total, decimal tax)
+            {
+                if (total <= 0)
+                    return new decimal[4];
+                if (!ApplyTax)
+                    return new[] { PosRoundUp(total * (SvcPercent / 100)), 0m, PosRoundUp(total * (CashPercent / 100)), 0m };
+                if (total < tax)
+                    return new decimal[4];
+
+                // Utility.RemoveTaxForSVCFee: no fee tax when the ticket has no tax (VAT tickets never get here).
+                bool removeTax = tax == 0;
+                decimal net = total - tax;
+                decimal svc = PosRoundUp(net * (SvcPercent / 100));
+                decimal svcTax = svc <= 0 || removeTax ? 0 : PosRoundUp(TaxRate * svc / 100);
+                decimal svcTotal = svc + svcTax;
+                decimal cd = PosRoundUp(net * (CashPercent / 100));
+                decimal cdTax = cd <= 0 || removeTax || svcTotal == 0 ? 0 : PosRoundUp(TaxRate * cd / 100);
+                return new[] { svcTotal, svcTax, cd + cdTax, cdTax };
+            }
+        }
+
+        /// <summary>Service charges of a ticket and their tax, as MasterSaleReceipt.CalculateAmountWithFee leaves them.</summary>
+        private sealed class ServiceCharges
+        {
+            public decimal Party, PartyTax, Area, AreaTax, Service, ServiceTax, Auto, AutoTax, Total, Tax;
+            public string TaxCodeID = "0";
+            public decimal TaxRate;
+            /// <summary>One row per service charge tax (SaleReceiptServiceChargeTaxDetails).</summary>
+            public List<ServiceChargeTaxRow> Rows = new List<ServiceChargeTaxRow>();
+        }
+
+        private sealed class ServiceChargeTaxRow
+        {
+            public string Code;
+            public decimal Rate, ServiceTax, PartyTax, AreaTax, AutoTax;
+        }
+
+        /// <summary>
+        /// Party service fee, area fee, manual service charge and auto gratuity of the POS (MasterSaleReceipt.CalculateExtraCharge,
+        /// CalculateAmountWithFee, CalculateAutoGratuity, CalculateMultiTax_ServiceChargeTax) for a ticket without discount, VAT,
+        /// extra fee, order fee or delivery fee.
+        /// </summary>
+        private sealed class ServiceChargeRules
+        {
+            public bool AddItemTax, PartyOn, AreaOn, ManualOn, AutoOn, RemoveTax;
+            public decimal PartyPercent, AreaPercent, ServicePercent, ServiceFixed, AutoPercent;
+            /// <summary>Service charge tax codes (ChargeTypeTaxes, charge type 1) in SortOrder: code, rate. Null = no tax table.</summary>
+            public List<KeyValuePair<string, decimal>> TaxRows;
+
+            /// <param name="subtotal">Σ RoundUp(Price × Quantity) of the lines (no comp lines).</param>
+            /// <param name="itemsTax">Tax of the lines.</param>
+            public ServiceCharges For(decimal subtotal, decimal itemsTax)
+            {
+                ServiceCharges c = new ServiceCharges();
+                decimal b = subtotal + (AddItemTax ? itemsTax : 0);
+                if (PartyOn) c.Party = PosRoundUp(PartyPercent * b / 100);
+                if (AreaOn) c.Area = PosRoundUp(AreaPercent * b / 100);
+                if (ManualOn) c.Service = ServicePercent != 0 ? PosRoundUp(b * ServicePercent / 100) : PosRoundUp(ServiceFixed);
+                // Auto gratuity on the subtotal plus all the fees before it.
+                if (AutoOn && AutoPercent > 0) c.Auto = PosRoundUp(AutoPercent * (b + c.Party + c.Area + c.Service) / 100);
+                c.Total = PosRoundUp(c.Party + c.Area + c.Service + c.Auto);
+
+                // Utility.RemoveTax / RemoveTaxForSVCFee (no item tax), no tax table, or nothing to tax: no service charge tax.
+                if (RemoveTax || itemsTax == 0 || TaxRows == null || c.Total == 0)
+                    return c;
+
+                decimal rateSum = 0;
+                foreach (var row in TaxRows)
+                {
+                    rateSum += row.Value;
+                    if (row.Key == "0")
+                        continue;
+                    decimal total = PosRoundUp(c.Total * row.Value / 100);
+                    decimal p = PosRoundUp(c.Party * row.Value / 100), a = PosRoundUp(c.Area * row.Value / 100),
+                        s = PosRoundUp(c.Service * row.Value / 100), g = PosRoundUp(c.Auto * row.Value / 100);
+                    decimal diff = total - (p + a + s + g);
+                    // DistributeRoundingDifference, then DistributeRoundingDifference_Amount, in the POS order
+                    // (party, area, service, extra fee, auto gratuity, order fee).
+                    if (diff != 0)
+                    {
+                        if (p != 0) p += diff;
+                        else if (a != 0) a += diff;
+                        else if (s != 0) s += diff;
+                        else if (g != 0) g += diff;
+                        else if (c.Party != 0) p += diff;
+                        else if (c.Area != 0) a += diff;
+                        else if (c.Service != 0) s += diff;
+                        else if (c.Auto != 0) g += diff;
+                    }
+                    c.PartyTax += p;
+                    c.AreaTax += a;
+                    c.ServiceTax += s;
+                    c.AutoTax += g;
+                    c.Tax += total;
+                    c.Rows.Add(new ServiceChargeTaxRow { Code = row.Key, Rate = row.Value, ServiceTax = s, PartyTax = p, AreaTax = a, AutoTax = g });
+                }
+                int min = TaxRows.Count == 0 ? 0 : TaxRows.Min(r => int.TryParse(r.Key, out int code) ? code : 0);
+                c.TaxCodeID = min.ToString();
+                c.TaxRate = rateSum;
+                return c;
+            }
+        }
+
+        /// <summary>What the POS refund writes on a one-payment ticket with an SVC fee, a cash discount or a service charge.</summary>
+        private sealed class RefundFeePlan
+        {
+            public CardFeeRules Rules;
+            public bool IsCash, IsCard, HasCardFees, HasCharges;
+            public DataRow Receipt, Payment;
+            public decimal TotalOld, TaxOld, TotalNew, TaxNew;
+            public decimal SvcOld, CdOld, SvcNew, SvcTaxNew, CdNew, CdTaxNew;
+            public ServiceCharges Charges;
+            public bool ServerApplyTax;
+            public Dictionary<string, decimal> PaymentCharges;
+
+            public decimal TicketDrop => TotalOld - TotalNew;
+            public decimal TaxDrop => TaxOld - TaxNew;
+
+            /// <summary>SaleReceipts columns, as SaleWorkItem.CalculateRefundMasterSaleReceipt + UpdateTicketRefundFinished leave them.</summary>
+            public Dictionary<string, decimal> HeaderValues()
+            {
+                bool cashPaid = IsCash && CdNew > 0;
+                Dictionary<string, decimal> values = new Dictionary<string, decimal>();
+                if (HasCardFees)
+                {
+                    values["SVCFeeAmount"] = SvcNew;
+                    values["SVCFeeTaxAmount"] = SvcTaxNew;
+                    values["SVCFeePaidAmount"] = SvcNew;
+                    values["SVCFeeTaxPaidAmount"] = SvcTaxNew;
+                    values["CashDiscountAmount"] = CdNew;
+                    values["CashDiscountTaxAmount"] = CdTaxNew;
+                    values["CashDiscountPaidAmount"] = cashPaid ? CdNew : 0;
+                    values["CashDiscountTaxPaidAmount"] = cashPaid ? CdTaxNew : 0;
+                }
+                if (HasCharges)
+                {
+                    values["PartyServiceFeeAmount"] = Charges.Party;
+                    values["PartyServiceFeeTaxAmount"] = Charges.PartyTax;
+                    values["AreaFeeAmount"] = Charges.Area;
+                    values["AreaFeeTaxAmount"] = Charges.AreaTax;
+                    values["ServiceFee"] = Charges.Service;
+                    values["ServiceFeeTaxAmount"] = Charges.ServiceTax;
+                    values["AutoGratuityAmount"] = Charges.Auto;
+                    values["AutoGratuityTaxAmount"] = Charges.AutoTax;
+                    values["ServiceChargeTaxAmount"] = Charges.Tax;
+                    values["ServiceChargeTaxRate"] = Charges.TaxRate;
+                    values["SalesOrderFee"] = Charges.Total;
+                }
+                return values.Where(v => Receipt.Table.Columns.Contains(v.Key)).ToDictionary(v => v.Key, v => v.Value);
+            }
+
+            /// <summary>Payment columns, as RedistributeRefundPaymentsForOnlyMethod + ReUpdateServiceCharge leave them.</summary>
+            public Dictionary<string, decimal> PaymentValues()
+            {
+                Dictionary<string, decimal> values = new Dictionary<string, decimal>(PaymentCharges)
+                {
+                    ["SVCFeeAmount"] = SvcNew,
+                    ["SVCFeeTaxAmount"] = SvcTaxNew,
+                    ["CashDiscountAmount"] = IsCash ? CdNew : 0,
+                    ["CashDiscountTaxAmount"] = IsCash ? CdTaxNew : 0,
+                    ["TaxAmountByPaymentModeTaxCustomFee"] = ServerApplyTax ? TaxNew : 0,
+                    ["IsCalculateTaxCustomFee"] = ServerApplyTax && SvcTaxNew != 0 ? 1 : 0,
+                };
+                // A cash payment carries no card fee after the POS refund.
+                if (IsCash && RowValue(Payment, "MerchantFee") != 0)
+                    values["MerchantFee"] = 0;
+                return values.Where(v => Payment.Table.Columns.Contains(v.Key)).ToDictionary(v => v.Key, v => v.Value);
+            }
+        }
+
+        /// <summary>Payment columns that only a service charge fills.</summary>
+        private static readonly string[] PaymentServiceChargeColumns = { "PaidServiceFee", "ServiceFee", "ServiceFeeTaxAmount",
+            "AreaFeeAmount", "AreaFeeTaxAmount", "PartyServiceFeeAmount", "PartyServiceFeeTaxAmount", "AutoGratuityAmount", "AutoGratuityTaxAmount",
+            "OrderFeeAmount", "OrderFeeTaxAmount", "SVCFeeForServiceCharge", "SVCFeeForServiceFee", "SVCFeeForPartyServiceFeeAmount",
+            "SVCFeeForAreaFeeAmount", "SVCFeeForAutoGratuityAmount", "SVCFeeForOrderFeeAmount", "MerchantFeeForServiceFee",
+            "MerchantFeeForAreaFeeAmount", "MerchantFeeForPartyServiceFeeAmount", "MerchantFeeForAutoGratuityAmount", "MerchantFeeForOrderFeeAmount",
+            "MerchantFeeForServiceFeeTaxAmount", "MerchantFeeForAreaFeeTaxAmount", "MerchantFeeForPartyServiceFeeTaxAmount",
+            "MerchantFeeForAutoGratuityTaxAmount", "MerchantFeeForOrderFeeTaxAmount" };
+
+        /// <summary>
+        /// The service charge columns of the payment, as SaleReceipt_New.ReUpdateServiceCharge writes them from the ticket
+        /// (only party / area / manual service charges here). SVCFeeFor* and MerchantFeeFor* only for a card.
+        /// </summary>
+        private static Dictionary<string, decimal> PaymentServiceCharges(ServiceCharges c, bool isCard, bool applyTax, decimal svcPercent, bool svcIsPercent,
+            decimal merchantPercent, decimal storeMerchantPercent)
+        {
+            // Configuration.CalculateSVCFee (no surcharge, tax not included in the fee).
+            Func<decimal, bool, decimal> svcFee = (amount, apply) =>
+                amount == 0 || !svcIsPercent ? 0 : apply ? PosRoundUp(amount * (svcPercent / 100)) : Math.Round(amount * (svcPercent / 100), 2);
+            // Configuration.CalculateMerchantFee(session, amount, percent).
+            Func<decimal, decimal> merchantFee = amount =>
+                merchantPercent <= 0 ? Math.Round(amount * (storeMerchantPercent / 100), 2) : amount <= 0 ? 0 : Math.Round(amount * (merchantPercent / 100), 2);
+
+            decimal service = c.Service + c.ServiceTax, area = c.Area + c.AreaTax, party = c.Party + c.PartyTax, auto = c.Auto + c.AutoTax;
+            decimal paid = service + area + party + auto;
+            Dictionary<string, decimal> v = new Dictionary<string, decimal>
+            {
+                ["ServiceFee"] = service,
+                ["AreaFeeAmount"] = area,
+                ["PartyServiceFeeAmount"] = party,
+                ["AutoGratuityAmount"] = auto,
+                ["OrderFeeAmount"] = 0,
+                ["PaidServiceFee"] = paid,
+                ["ServiceFeeTaxAmount"] = c.ServiceTax,
+                ["AreaFeeTaxAmount"] = c.AreaTax,
+                ["PartyServiceFeeTaxAmount"] = c.PartyTax,
+                ["AutoGratuityTaxAmount"] = c.AutoTax,
+                ["OrderFeeTaxAmount"] = 0,
+            };
+            foreach (string column in new[] { "SVCFeeForServiceCharge", "SVCFeeForServiceFee", "SVCFeeForPartyServiceFeeAmount", "SVCFeeForAreaFeeAmount",
+                "SVCFeeForAutoGratuityAmount", "SVCFeeForOrderFeeAmount", "MerchantFeeForServiceFee", "MerchantFeeForAreaFeeAmount",
+                "MerchantFeeForPartyServiceFeeAmount", "MerchantFeeForAutoGratuityAmount", "MerchantFeeForOrderFeeAmount",
+                "MerchantFeeForServiceFeeTaxAmount", "MerchantFeeForAreaFeeTaxAmount", "MerchantFeeForPartyServiceFeeTaxAmount",
+                "MerchantFeeForAutoGratuityTaxAmount", "MerchantFeeForOrderFeeTaxAmount" })
+                v[column] = 0;
+            if (!isCard)
+                return v;
+
+            if (applyTax)
+            {
+                decimal taxes = c.ServiceTax + c.PartyTax + c.AreaTax + c.AutoTax;
+                v["SVCFeeForServiceCharge"] = svcFee(paid - taxes, true);
+                v["SVCFeeForServiceFee"] = svcFee(service - c.ServiceTax, true);
+                v["SVCFeeForPartyServiceFeeAmount"] = svcFee(party - c.PartyTax, true);
+                v["SVCFeeForAreaFeeAmount"] = svcFee(area - c.AreaTax, true);
+                v["SVCFeeForAutoGratuityAmount"] = svcFee(auto - c.AutoTax, true);
+                v["MerchantFeeForServiceFee"] = merchantFee(service - c.ServiceTax + v["SVCFeeForServiceFee"]);
+                v["MerchantFeeForAreaFeeAmount"] = merchantFee(area - c.AreaTax + v["SVCFeeForAreaFeeAmount"]);
+                v["MerchantFeeForPartyServiceFeeAmount"] = merchantFee(party - c.PartyTax + v["SVCFeeForPartyServiceFeeAmount"]);
+                v["MerchantFeeForAutoGratuityAmount"] = merchantFee(auto - c.AutoTax + v["SVCFeeForAutoGratuityAmount"]);
+
+                // CalculateMerchantFeeForServiceChargeTax: each tax on its own, the rounding gap on one of them.
+                decimal onAll = merchantFee(taxes);
+                decimal st = merchantFee(c.ServiceTax), at = merchantFee(c.AreaTax), pt = merchantFee(c.PartyTax), gt = merchantFee(c.AutoTax);
+                decimal gap = st + at + pt + gt - onAll;
+                if (gap != 0)
+                {
+                    if (pt > 0) pt -= gap;
+                    else if (at > 0) at -= gap;
+                    else if (st > 0) st -= gap;
+                    else if (gt > 0) gt -= gap;
+                }
+                v["MerchantFeeForServiceFeeTaxAmount"] = st;
+                v["MerchantFeeForAreaFeeTaxAmount"] = at;
+                v["MerchantFeeForPartyServiceFeeTaxAmount"] = pt;
+                v["MerchantFeeForAutoGratuityTaxAmount"] = gt;
+            }
+            else
+            {
+                v["SVCFeeForServiceCharge"] = svcFee(paid, false);
+                v["SVCFeeForServiceFee"] = svcFee(service, false);
+                v["SVCFeeForPartyServiceFeeAmount"] = svcFee(party, false);
+                v["SVCFeeForAreaFeeAmount"] = svcFee(area, false);
+                v["SVCFeeForAutoGratuityAmount"] = svcFee(auto, false);
+                v["MerchantFeeForServiceFee"] = merchantFee(service + v["SVCFeeForServiceFee"]);
+                v["MerchantFeeForAreaFeeAmount"] = merchantFee(area + v["SVCFeeForAreaFeeAmount"]);
+                v["MerchantFeeForPartyServiceFeeAmount"] = merchantFee(party + v["SVCFeeForPartyServiceFeeAmount"]);
+                v["MerchantFeeForAutoGratuityAmount"] = merchantFee(auto + v["SVCFeeForAutoGratuityAmount"]);
+            }
+            return v;
+        }
+
+        /// <summary>Lines of the ticket as they stand after the refund: (line, quantity left) for every line not refunded already.</summary>
+        private IEnumerable<Tuple<DataRow, decimal>> LinesAfterRefund(RefundCheck before)
+        {
+            foreach (DataRow line in before.Lines.Rows)
+            {
+                if (Utility.GetIntFromRow("Status", line) == 2)
+                    continue;
+                decimal quantity = (decimal)Convert.ToDouble(line["Quantity"] == DBNull.Value ? 0 : line["Quantity"]);
+                ObjectValues item = requestModel.objectValues.FirstOrDefault(o => string.Equals(o.SaleReceiptDetailID?.ToString(), line["SaleReceiptDetailID"].ToString(), StringComparison.OrdinalIgnoreCase));
+                if (item != null)
+                    quantity = item.IsPartialRefund ? quantity - item.RefundQuantity : 0;
+                if (quantity != 0)
+                    yield return Tuple.Create(line, quantity);
+            }
+        }
+
+        /// <summary>CalculateTotalExtPrice_NoDiscount_NoPayOut: Σ RoundUp(Price × Quantity) of the lines that are not comp.</summary>
+        private static decimal ChargeBase(IEnumerable<Tuple<DataRow, decimal>> lines)
+        {
+            decimal sum = 0;
+            foreach (var l in lines)
+            {
+                DataRow r = l.Item1;
+                if (r.Table.Columns.Contains("IsCompItem") && r["IsCompItem"] != DBNull.Value && Convert.ToBoolean(r["IsCompItem"]))
+                    continue;
+                sum += PosRoundUp(Utility.GetDecimalFromRow("Price", r) * l.Item2);
+            }
+            return sum;
+        }
+
+        /// <summary>
+        /// SVC fee, cash discount and service charges after the refund, the way the POS refund screen and server work them out
+        /// (SaleWorkItem.OnShowFormItemsViewRefundTicketFinish → CalculateRefundMasterSaleReceipt / UpdateTotalSale,
+        /// SaleReceipt_New.RedistributeRefundPaymentsForOnlyMethod → ReUpdateServiceCharge). Null when the ticket has none of them.
+        /// To be exact or stop, it only goes on when:
+        ///  - the ticket has one payment, cash or a card in the Merchant database;
+        ///  - the store setup is one the formulas were checked against (see the stops below);
+        ///  - the ticket's fee percents are the store's (the POS refuses the refund otherwise too);
+        ///  - the formulas give back, to the cent, everything saved on the ticket, its payment and its service charge tax rows
+        ///    before the refund.
+        /// </summary>
+        private RefundFeePlan PlanRefundFees(SqlCommand cmd, RefundCheck before, decimal refundTotal, decimal refundTax)
+        {
+            DataRow receipt = before.Receipt, payment = before.Payment;
+            string[] feeColumns = { "SVCFeeAmount", "SVCFeeTaxAmount", "CashDiscountAmount", "CashDiscountTaxAmount" };
+            bool hasCardFees = feeColumns.Any(c => RowValue(receipt, c) != 0 || RowValue(payment, c) != 0);
+            bool hasCharges = ServiceChargeColumns.Any(c => RowValue(receipt, c) != 0) || PaymentServiceChargeColumns.Any(c => RowValue(payment, c) != 0);
+            if (!hasCardFees && !hasCharges)
+                return null;
+
+            const string manual = " Refunding it needs a manual fix - contact TruongDS.";
+            string what = hasCharges ? "a service charge" : "an SVC fee / cash discount";
+            foreach (string column in new[] { "SVCFeeAmount", "SVCFeePercent", "SVCFeePaidAmount", "CashDiscountAmount", "CashDiscountPercent", "CashDiscountPaidAmount", "PaidAmount" })
+                if (hasCardFees && !receipt.Table.Columns.Contains(column))
+                    throw new RefundStop($"This ticket has an SVC fee / cash discount but the database has no SaleReceipts.{column}." + manual);
+
+            cmd.Parameters.Clear();
+            cmd.CommandText = "select count(*) from SaleReceiptPaymentDetails where SaleReceiptID = @id";
+            cmd.Parameters.AddWithValue("@id", receipt["SaleReceiptID"]);
+            int paymentCount = Convert.ToInt32(cmd.ExecuteScalar());
+            cmd.Parameters.Clear();
+            if (paymentCount != 1)
+                throw new RefundStop($"This ticket has {what} and was paid with more than one payment; the POS shares it per payment." + manual);
+
+            int method = Utility.GetIntFromRow("PaymentMethodID", payment);
+            bool isCash = method == 1;
+            if (!isCash && !(method == 2 && before.IsCard))
+                throw new RefundStop($"A ticket with {what} is only worked out again for a cash or card payment." + manual);
+            if (isCash)
+            {
+                // The POS treats a non-card method with CashAdjust 2 like a card (no cash discount, a card fee).
+                cmd.CommandText = "if col_length('PaymentMethods', 'CashAdjust') is not null select CashAdjust from PaymentMethods where PaymentMethodID = @m";
+                cmd.Parameters.AddWithValue("@m", method);
+                object cashAdjust = cmd.ExecuteScalar();
+                cmd.Parameters.Clear();
+                if (Utility.GetIntFromObject(cashAdjust) == 2)
+                    throw new RefundStop("The cash payment method is set to charge like a card (CashAdjust 2)." + manual);
+            }
+
+            bool svcIsPercent = ConfigText(cmd, "CreditCardConfigValue.SVCFeeType") == "1";
+            bool taxInFee = ConfigText(cmd, "CreditCardConfigValue.TaxIncludeInSVCFee") == "1";
+            int mode = receipt.Table.Columns.Contains("CreditCardFeeMode") && receipt["CreditCardFeeMode"] != DBNull.Value
+                ? Utility.GetIntFromRow("CreditCardFeeMode", receipt) : (int)ConfigNumber(cmd, "SystemConfigValue.CreditCardFeeMode");
+            if (mode == 2 || ConfigText(cmd, "SystemConfigValue.EnableSurcharge") == "1")
+                throw new RefundStop("The store charges a card surcharge." + manual);
+            if (ConfigText(cmd, "SystemConfigValue.EnableDualPrice") == "1" && ConfigNumber(cmd, "CreditCardConfigValue.DualPricePercent") > 0)
+                throw new RefundStop("The store uses dual price." + manual);
+            if (before.Lines.Columns.Contains("TaxType")
+                && before.Lines.Rows.Cast<DataRow>().Any(r => Utility.GetIntFromRow("Status", r) != 2 && Utility.GetIntFromRow("TaxType", r) == 1 && Utility.GetDecimalFromRow("TaxAmount", r) != 0))
+                throw new RefundStop("This ticket has a VAT line." + manual);
+
+            // The POS refuses a partial refund on a ticket with a negative or payout item (it is left out of every fee base).
+            DataTable negative = LoadRows(cmd, "select count(*) n from SaleReceiptDetails d join Items i on i.ItemID = d.ItemID " +
+                "where d.SaleReceiptID = @id and d.Status <> 2 and i.DeptDeptID in (-1, -3)", receipt["SaleReceiptID"]);
+            if (Convert.ToInt32(negative.Rows[0]["n"]) > 0)
+                throw new RefundStop($"This ticket has {what} and a negative or payout item; the POS does not allow a partial refund on it either." + manual);
+
+            decimal svcConfig = ConfigNumber(cmd, "CreditCardConfigValue.SVCFee");
+            CardFeeRules rules = new CardFeeRules();
+            if (hasCardFees)
+            {
+                if (!svcIsPercent)
+                    throw new RefundStop("The store's SVC fee is not a percent." + manual);
+                if (taxInFee)
+                    throw new RefundStop("The store includes the tax in the SVC fee." + manual);
+                if (isCash && (ConfigText(cmd, "SystemConfigValue.CashRoundingEnabled") ?? "0") != "0")
+                    throw new RefundStop("The store rounds cash payments." + manual);
+                rules.SvcPercent = svcConfig;
+                rules.CashPercent = ConfigNumber(cmd, "CreditCardConfigValue.CashDiscount");
+                // The POS refuses a refund when the ticket's percents are no longer the store's (CASH_DISCOUNT_INFORMATION ... WAS_CHANGED).
+                if (RowValue(receipt, "SVCFeePercent") != rules.SvcPercent || RowValue(receipt, "CashDiscountPercent") != rules.CashPercent)
+                    throw new RefundStop($"The SVC fee / cash discount percent of this ticket ({RowValue(receipt, "SVCFeePercent"):0.####}% / {RowValue(receipt, "CashDiscountPercent"):0.####}%) " +
+                        $"is not the store's now ({rules.SvcPercent:0.####}% / {rules.CashPercent:0.####}%); the POS refuses this refund too.");
+                if (isCash && rules.SvcPercent != rules.CashPercent && (RowValue(receipt, "CashDiscountAmount") != 0 || RowValue(payment, "CashDiscountAmount") != 0))
+                    throw new RefundStop("The cash discount percent differs from the SVC fee percent, so the POS shares the cash discount per item." + manual);
+
+                // Tax on the SVC fee (SetupWorkItem): the custom fee tax code has a rate and the store charges an SVC fee.
+                string taxCode = ConfigText(cmd, "CreditCardConfigValue.TaxCodeIDForCustomFee");
+                if (!string.IsNullOrWhiteSpace(taxCode) && taxCode != "0")
+                {
+                    DataTable rates = LoadRows(cmd, "select a.SingleTaxRatePercentage from TaxCodeDetails d join TaxAuthorities a on a.TaxAuthorityID = d.TaxAuthorityID where d.TaxCodeID = @id", taxCode);
+                    if (rates.Rows.Count > 1)
+                        throw new RefundStop("The SVC fee tax code has more than one tax rate." + manual);
+                    if (rates.Rows.Count == 1)
+                        rules.TaxRate = Utility.GetDecimalFromRow("SingleTaxRatePercentage", rates.Rows[0]);
+                }
+                rules.ApplyTax = rules.SvcPercent > 0 && rules.TaxRate > 0;
+            }
+
+            bool receiptInfoTax = false;
+            decimal guestsBySplit = -1;
+            try
+            {
+                string info = receipt.Table.Columns.Contains("ReceiptInfo") ? Utility.GetStringFromRow("ReceiptInfo", receipt) : null;
+                if (!string.IsNullOrWhiteSpace(info))
+                {
+                    Newtonsoft.Json.Linq.JObject json = Newtonsoft.Json.Linq.JObject.Parse(info);
+                    receiptInfoTax = json.Value<bool?>("IsApplyTaxForSVCFee") ?? false;
+                    guestsBySplit = json.Value<decimal?>("NumberOfGuestsBySplit") ?? -1;
+                }
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                receiptInfoTax = false;
+            }
+
+            // ---- service charges -------------------------------------------------------------------------------
+            ServiceChargeRules chargeRules = null;
+            bool scTaxTable = false;
+            if (hasCharges)
+            {
+                foreach (string column in new[] { "ExtraFeeAmount", "ExtraFeeTaxAmount", "OrderFeeAmount", "OrderFeeValue", "DeliveryFee", "TotalDiscountAmount" })
+                    if (RowValue(receipt, column) != 0)
+                        throw new RefundStop($"This ticket has a service charge together with {column}; that is not worked out by the tool." + manual);
+                if (RowValue(payment, "OrderFeeAmount") != 0)
+                    throw new RefundStop("The payment has an order fee; that is not worked out by the tool." + manual);
+                if (ConfigText(cmd, "SystemConfigValue.AutoServiceFeeCalculate") == "1")
+                    throw new RefundStop("The store works the service fee out per item." + manual);
+                if (before.Lines.Rows.Cast<DataRow>().Any(r => Utility.GetIntFromRow("Status", r) != 2 && r.Table.Columns.Contains("IsDeposit") && r["IsDeposit"] != DBNull.Value && Convert.ToBoolean(r["IsDeposit"]))
+                    || (receipt.Table.Columns.Contains("IsDeposit") && receipt["IsDeposit"] != DBNull.Value && Convert.ToBoolean(receipt["IsDeposit"])))
+                    throw new RefundStop("This is a deposit ticket." + manual);
+                foreach (string column in new[] { "SalesOrderFee", "ServiceChargeTaxAmount", "PartyServiceFee", "AreaFee", "ServiceFeePercent", "SaleReceiptType" })
+                    if (!receipt.Table.Columns.Contains(column))
+                        throw new RefundStop($"This ticket has a service charge but the database has no SaleReceipts.{column}." + manual);
+
+                // Utility.UpdateServiceChargeAndRemoveTaxConfig: which charges the ticket's sale type allows.
+                int saleReceiptType = Utility.GetIntFromRow("SaleReceiptType", receipt);
+                if (saleReceiptType == 28)
+                    throw new RefundStop("This is a gift card ticket." + manual);
+                bool removeArea = false, removeManual = false, removeParty = false, removeAuto = false, removeTax = false;
+                if (saleReceiptType >= 0)
+                {
+                    Dictionary<int, int> typeOf = new Dictionary<int, int> { [8] = 0, [10] = 2, [12] = 3, [14] = 4, [16] = 1, [18] = 5, [20] = 6, [21] = 7, [22] = 8, [23] = 9, [24] = 10, [25] = 11, [26] = 12 };
+                    int saleTypeID = typeOf.TryGetValue(saleReceiptType, out int t) ? t : 0;
+                    DataTable saleType = LoadRows(cmd, "if object_id('SaleTypes') is not null select RemoveTax from SaleTypes where SaleTypeID = @id", saleTypeID);
+                    if (saleType.Rows.Count != 1)
+                        throw new RefundStop($"The sale type {saleTypeID} of this ticket is not set up in SaleTypes." + manual);
+                    removeTax = saleType.Rows[0]["RemoveTax"] != DBNull.Value && Convert.ToBoolean(saleType.Rows[0]["RemoveTax"]);
+                    DataTable allowed = LoadRows(cmd, "if object_id('SaleTypeDetails') is not null select ServiceChargeID from SaleTypeDetails where SaleTypeID = @id", saleTypeID);
+                    HashSet<int> on = new HashSet<int>(allowed.Rows.Cast<DataRow>().Select(r => Convert.ToInt32(r["ServiceChargeID"])));
+                    removeArea = !on.Contains(1);
+                    removeManual = !on.Contains(2);
+                    removeParty = !on.Contains(3);
+                    removeAuto = !on.Contains(4);
+                }
+                if (receipt.Table.Columns.Contains("StatusSaleReceipt") && Utility.GetIntFromRow("StatusSaleReceipt", receipt) == 1)
+                    removeTax = true;
+
+                // Party fee only for a party big enough (MasterSaleReceipt.CalculateExtraCharge).
+                decimal guests = RowValue(receipt, "GuestsNum");
+                // MasterSaleReceipt.ReferenceSale is SaleReceipts.RefSaleReceiptID (a split ticket).
+                if (receipt.Table.Columns.Contains("RefSaleReceiptID") && !string.IsNullOrWhiteSpace(Utility.GetStringFromRow("RefSaleReceiptID", receipt)) && guestsBySplit != -1)
+                    guests = guestsBySplit;
+                decimal minimumParty = ConfigNumber(cmd, "SystemConfigValue.MinimumPartySize");
+
+                chargeRules = new ServiceChargeRules
+                {
+                    AddItemTax = ConfigText(cmd, "SystemConfigValue.CalculateExtraFeeBeforeTax") == "0",
+                    PartyOn = !removeParty && (guests >= minimumParty || minimumParty == 0),
+                    AreaOn = !removeArea,
+                    ManualOn = !removeManual,
+                    AutoOn = !removeAuto,
+                    AutoPercent = RowValue(receipt, "AutoGratuityPercent"),
+                    RemoveTax = removeTax,
+                    PartyPercent = RowValue(receipt, "PartyServiceFee"),
+                    AreaPercent = RowValue(receipt, "AreaFee"),
+                    ServicePercent = RowValue(receipt, "ServiceFeePercent"),
+                    ServiceFixed = RowValue(receipt, "ServiceFee"),
+                };
+                cmd.Parameters.Clear();
+                cmd.CommandText = "select case when object_id('ChargeTypeTaxes') is not null and object_id('TaxCodes') is not null then 1 else 0 end";
+                scTaxTable = Convert.ToInt32(cmd.ExecuteScalar()) == 1;
+                if (scTaxTable)
+                {
+                    DataTable taxRows = LoadRows(cmd, "select cast(t.TaxCodeID as nvarchar(50)) TaxCodeID, isnull(ta.SingleTaxRatePercentage, 0) Rate from TaxCodes t " +
+                        "left join TaxCodeDetails td on t.TaxCodeID = td.TaxCodeID left join TaxAuthorities ta on td.TaxAuthorityID = ta.TaxAuthorityID " +
+                        "where t.TaxCodeID in (select TaxCodeID from ChargeTypeTaxes where ChargeTypeID = @id) order by t.SortOrder", 1);
+                    chargeRules.TaxRows = taxRows.Rows.Cast<DataRow>()
+                        .Select(r => new KeyValuePair<string, decimal>(Utility.GetStringFromRow("TaxCodeID", r).Trim(), Utility.GetDecimalFromRow("Rate", r))).ToList();
+                }
+            }
+
+            // ---- the formulas must give back what is saved now, to the cent -------------------------------------
+            decimal total = Utility.GetDecimalFromRow("TotalAmount", receipt), tax = Utility.GetDecimalFromRow("TaxAmount", receipt);
+            List<string> off = new List<string>();
+            Action<string, decimal, decimal> same = (name, saved, formula) => { if (saved != formula) off.Add($"{name} {saved:0.00##} (formula {formula:0.00##})"); };
+            decimal[] now = rules.For(total, tax);
+            same("ticket SVC fee", RowValue(receipt, "SVCFeeAmount"), now[0]);
+            same("ticket SVC fee tax", RowValue(receipt, "SVCFeeTaxAmount"), now[1]);
+            same("ticket cash discount", RowValue(receipt, "CashDiscountAmount"), now[2]);
+            same("ticket cash discount tax", RowValue(receipt, "CashDiscountTaxAmount"), now[3]);
+            same("ticket SVC fee paid", RowValue(receipt, "SVCFeePaidAmount"), now[0]);
+            same("ticket cash discount paid", RowValue(receipt, "CashDiscountPaidAmount"), isCash && now[2] > 0 ? now[2] : 0);
+            same("ticket paid", RowValue(receipt, "PaidAmount"), total);
+            same("payment SVC fee", RowValue(payment, "SVCFeeAmount"), now[0]);
+            same("payment SVC fee tax", RowValue(payment, "SVCFeeTaxAmount"), now[1]);
+            same("payment cash discount", RowValue(payment, "CashDiscountAmount"), isCash ? now[2] : 0);
+            same("payment cash discount tax", RowValue(payment, "CashDiscountTaxAmount"), isCash ? now[3] : 0);
+            same("payment amount", Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn"), total);
+
+            decimal merchantPercent = RowValue(payment, "MerchantFeePercent");
+            decimal storeMerchantPercent = ConfigNumber(cmd, "CreditCardConfigValue.MerchantFee");
+            bool serverApplyNow = receiptInfoTax || RowValue(receipt, "SVCFeeTaxAmount") != 0;
+            if (serverApplyNow && taxInFee && hasCharges)
+                throw new RefundStop("The store includes the tax in the SVC fee." + manual);
+
+            ServiceCharges chargesNow = new ServiceCharges(), chargesAfter = new ServiceCharges();
+            decimal totalNew, taxNew;
+            if (hasCharges)
+            {
+                List<Tuple<DataRow, decimal>> linesNow = before.Lines.Rows.Cast<DataRow>().Where(r => Utility.GetIntFromRow("Status", r) != 2)
+                    .Select(r => Tuple.Create(r, (decimal)Convert.ToDouble(r["Quantity"] == DBNull.Value ? 0 : r["Quantity"]))).ToList();
+                // Comp lines are not in the ticket total (nor in the service charge base).
+                decimal itemsExt = linesNow.Where(l => !IsComp(l.Item1)).Sum(l => Utility.GetDecimalFromRow("ExtendedPrice", l.Item1));
+                decimal itemsTax = linesNow.Where(l => !IsComp(l.Item1)).Sum(l => Utility.GetDecimalFromRow("TaxAmount", l.Item1));
+                chargesNow = chargeRules.For(ChargeBase(linesNow), itemsTax);
+                same("party service fee", RowValue(receipt, "PartyServiceFeeAmount"), chargesNow.Party);
+                same("party service fee tax", RowValue(receipt, "PartyServiceFeeTaxAmount"), chargesNow.PartyTax);
+                same("area fee", RowValue(receipt, "AreaFeeAmount"), chargesNow.Area);
+                same("area fee tax", RowValue(receipt, "AreaFeeTaxAmount"), chargesNow.AreaTax);
+                same("service fee", RowValue(receipt, "ServiceFee"), chargesNow.Service);
+                same("service fee tax", RowValue(receipt, "ServiceFeeTaxAmount"), chargesNow.ServiceTax);
+                same("auto gratuity", RowValue(receipt, "AutoGratuityAmount"), chargesNow.Auto);
+                same("auto gratuity tax", RowValue(receipt, "AutoGratuityTaxAmount"), chargesNow.AutoTax);
+                same("service charge tax", RowValue(receipt, "ServiceChargeTaxAmount"), chargesNow.Tax);
+                same("service charge tax rate", RowValue(receipt, "ServiceChargeTaxRate"), chargesNow.TaxRate);
+                same("sales order fee", RowValue(receipt, "SalesOrderFee"), chargesNow.Total);
+                same("ticket total = lines + service charges", total, itemsExt + itemsTax + chargesNow.Total + chargesNow.Tax);
+                same("ticket tax = lines + service charge tax", tax, itemsTax + chargesNow.Tax);
+                if (receipt.Table.Columns.Contains("ServiceChargeTaxCodeID") && (Utility.GetStringFromRow("ServiceChargeTaxCodeID", receipt) ?? "").Trim() != chargesNow.TaxCodeID)
+                    off.Add($"service charge tax code {Utility.GetStringFromRow("ServiceChargeTaxCodeID", receipt)} (formula {chargesNow.TaxCodeID})");
+
+                // The service charge tax rows saved with the ticket.
+                cmd.Parameters.Clear();
+                cmd.CommandText = "select case when object_id('SaleReceiptServiceChargeTaxDetails') is not null then 1 else 0 end";
+                if (Convert.ToInt32(cmd.ExecuteScalar()) == 1)
+                {
+                    DataTable saved = LoadRows(cmd, "select cast(ServiceChargeTaxCodeID as nvarchar(50)) code, ServiceChargeTaxRate rate, ServiceFeeTaxAmount s, PartyServiceFeeTaxAmount p, AreaFeeTaxAmount a, " +
+                        "AutoGratuityTaxAmount g, ServiceFee sa, PartyServiceFeeAmount pa, AreaFeeAmount aa, AutoGratuityAmount ga from SaleReceiptServiceChargeTaxDetails where SaleReceiptID = @id", receipt["SaleReceiptID"]);
+                    List<string> want = chargesNow.Rows.Select(r => $"{r.Code}|{r.Rate:0.####}|{r.ServiceTax:0.00}|{r.PartyTax:0.00}|{r.AreaTax:0.00}|{r.AutoTax:0.00}|" +
+                        $"{chargesNow.Service:0.00}|{chargesNow.Party:0.00}|{chargesNow.Area:0.00}|{chargesNow.Auto:0.00}").OrderBy(x => x).ToList();
+                    List<string> have = saved.Rows.Cast<DataRow>().Select(r => $"{Utility.GetStringFromRow("code", r).Trim()}|{Utility.GetDecimalFromRow("rate", r):0.####}|{Utility.GetDecimalFromRow("s", r):0.00}|" +
+                        $"{Utility.GetDecimalFromRow("p", r):0.00}|{Utility.GetDecimalFromRow("a", r):0.00}|{Utility.GetDecimalFromRow("g", r):0.00}|" +
+                        $"{Utility.GetDecimalFromRow("sa", r):0.00}|{Utility.GetDecimalFromRow("pa", r):0.00}|{Utility.GetDecimalFromRow("aa", r):0.00}|{Utility.GetDecimalFromRow("ga", r):0.00}").OrderBy(x => x).ToList();
+                    if (!want.SequenceEqual(have))
+                        off.Add($"service charge tax rows [{string.Join("; ", have)}] (formula [{string.Join("; ", want)}])");
+                }
+
+                List<Tuple<DataRow, decimal>> linesAfter = LinesAfterRefund(before).ToList();
+                decimal itemsTaxAfter = itemsTax - refundTax;
+                chargesAfter = chargeRules.For(ChargeBase(linesAfter), itemsTaxAfter);
+                totalNew = itemsExt - (refundTotal - refundTax) + itemsTaxAfter + chargesAfter.Total + chargesAfter.Tax;
+                taxNew = itemsTaxAfter + chargesAfter.Tax;
+            }
+            else
+            {
+                // The POS builds the total again from the lines, so the saved total must be the charged lines.
+                same("ticket total = lines", total, before.ChargedLinesTotal);
+                same("ticket tax = lines tax", tax, before.ChargedLinesTax);
+                totalNew = total - refundTotal;
+                taxNew = tax - refundTax;
+            }
+
+            // The payment's service charge columns must be what ReUpdateServiceCharge gives for the ticket as saved.
+            Dictionary<string, decimal> paymentNow = PaymentServiceCharges(chargesNow, before.IsCard, serverApplyNow, svcConfig, svcIsPercent, merchantPercent, storeMerchantPercent);
+            foreach (var column in paymentNow)
+            {
+                // Only the service charge amounts are compared. The SVC fee / card fee shares (SVCFeeFor*, MerchantFeeFor*)
+                // are spread differently when the ticket is paid (the rounding cent moves between them) than when the POS
+                // refund rewrites them (ReUpdateServiceCharge, no spreading), and they follow the store rate of the day.
+                if (column.Key.StartsWith("SVCFeeFor", StringComparison.Ordinal) || column.Key.StartsWith("MerchantFeeFor", StringComparison.Ordinal))
+                    continue;
+                if (payment.Table.Columns.Contains(column.Key))
+                    same("payment " + column.Key, RowValue(payment, column.Key), column.Value);
+            }
+
+            if (off.Count > 0)
+                throw new RefundStop($"The fees on this ticket do not match the POS formulas ({string.Join(", ", off)})." + manual);
+
+            decimal[] after = rules.For(totalNew, taxNew);
+            bool serverApply = receiptInfoTax || after[1] != 0;
+            return new RefundFeePlan
+            {
+                Rules = rules,
+                IsCash = isCash,
+                IsCard = before.IsCard,
+                HasCardFees = hasCardFees,
+                HasCharges = hasCharges,
+                Receipt = receipt,
+                Payment = payment,
+                TotalOld = total,
+                TaxOld = tax,
+                TotalNew = totalNew,
+                TaxNew = taxNew,
+                SvcOld = now[0],
+                CdOld = now[2],
+                SvcNew = after[0],
+                SvcTaxNew = after[1],
+                CdNew = after[2],
+                CdTaxNew = after[3],
+                Charges = chargesAfter,
+                // SaleReceipt_New.ResolveIsApplyTaxCustomFee, on the ticket as the POS saves it.
+                ServerApplyTax = serverApply,
+                PaymentCharges = PaymentServiceCharges(chargesAfter, before.IsCard, serverApply, svcConfig, svcIsPercent, merchantPercent, storeMerchantPercent),
+            };
+        }
+
+        /// <summary>
+        /// SaleReceipt_New.SaveServiceChargeTaxDetails: the ticket's SaleReceiptServiceChargeTaxDetails rows are replaced by one row
+        /// per service charge tax (none when the service charges carry no tax). Nothing on databases without the table.
+        /// </summary>
+        private static void SaveServiceChargeTaxRows(SqlCommand cmd, object saleReceiptID, ServiceCharges charges)
+        {
+            DataTable columns = LoadRows(cmd, "select name from sys.columns where object_id = object_id(@id)", "SaleReceiptServiceChargeTaxDetails");
+            HashSet<string> has = new HashSet<string>(columns.Rows.Cast<DataRow>().Select(r => r["name"].ToString()), StringComparer.OrdinalIgnoreCase);
+            if (has.Count == 0)
+                return;
+
+            List<SqlParameter> parameters = new List<SqlParameter> { new SqlParameter("@sid", saleReceiptID) };
+            System.Text.StringBuilder sql = new System.Text.StringBuilder("delete from SaleReceiptServiceChargeTaxDetails where SaleReceiptID = @sid; ");
+            int n = 0;
+            foreach (var row in charges.Rows)
+            {
+                Dictionary<string, object> values = new Dictionary<string, object>
+                {
+                    ["SaleReceiptServiceChargeTaxDetailID"] = Guid.NewGuid(),
+                    ["SaleReceiptID"] = saleReceiptID,
+                    ["ServiceChargeTaxCodeID"] = row.Code,
+                    ["ServiceChargeTaxRate"] = row.Rate,
+                    ["ServiceFee"] = charges.Service,
+                    ["ServiceFeeTaxAmount"] = row.ServiceTax,
+                    ["PartyServiceFeeAmount"] = charges.Party,
+                    ["PartyServiceFeeTaxAmount"] = row.PartyTax,
+                    ["AreaFeeAmount"] = charges.Area,
+                    ["AreaFeeTaxAmount"] = row.AreaTax,
+                    ["AutoGratuityAmount"] = charges.Auto,
+                    ["AutoGratuityTaxAmount"] = row.AutoTax,
+                    ["ExtraFeeAmount"] = 0m,
+                    ["ExtraFeeTaxAmount"] = 0m,
+                    ["DeliveryFee"] = 0m,
+                    ["DeliveryFeeTaxAmount"] = 0m,
+                    ["OrderFeeAmount"] = 0m,
+                    ["OrderFeeTaxAmount"] = 0m,
+                };
+                List<string> names = values.Keys.Where(has.Contains).ToList();
+                sql.Append($"insert into SaleReceiptServiceChargeTaxDetails ({string.Join(", ", names)}) values ({string.Join(", ", names.Select(c => $"@r{n}_{c}"))}); ");
+                foreach (string c in names)
+                    parameters.Add(new SqlParameter($"@r{n}_{c}", values[c]));
+                n++;
+            }
+            ExecuteLogged(cmd, sql.ToString(), parameters.ToArray());
+        }
+
+        /// <summary>The card row's CreditCardInfo with the SVC fee amounts of the refund (null when there is nothing to change).</summary>
+        private static string WithCardInfoFees(string info, decimal svcFee, decimal svcFeeTax)
+        {
+            if (string.IsNullOrWhiteSpace(info))
+                return null;
+            try
+            {
+                Newtonsoft.Json.Linq.JObject json = Newtonsoft.Json.Linq.JObject.Parse(info);
+                json["SVCFeeAmount"] = svcFee;
+                json["SVCFeeTaxAmount"] = svcFeeTax;
+                return json.ToString(Newtonsoft.Json.Formatting.None);
+            }
+            catch (Newtonsoft.Json.JsonException)
+            {
+                return null;
+            }
+        }
+
+        private static string ConfigText(SqlCommand cmd, string name)
+        {
+            cmd.Parameters.Clear();
+            cmd.CommandText = "if object_id('Configurations') is not null select top 1 ConfigurationValue from Configurations where ConfigurationName = @n";
+            cmd.Parameters.AddWithValue("@n", name);
+            object value = cmd.ExecuteScalar();
+            cmd.Parameters.Clear();
+            return value == null || value == DBNull.Value ? null : value.ToString().Trim();
+        }
+
+        private static decimal ConfigNumber(SqlCommand cmd, string name)
+        {
+            return decimal.TryParse(ConfigText(cmd, name), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out decimal value) ? value : 0;
+        }
+
+        /// <summary>
+        /// True when the card row carries a merchant fee the POS did not work out: the payment has no fee and no rate,
+        /// and the store rate is 0. Seen on online orders (Merchant IsPhone, keyed in), where the web host writes
+        /// 3.846% of the card total; the POS formula would wrongly give 0 for them.
+        /// </summary>
+        private static bool IsHostCardFee(SqlCommand sqlCommand, DataRow payment, DataRow sale)
+        {
+            Func<DataRow, string, decimal> value = (row, column) =>
+                row != null && row.Table.Columns.Contains(column) ? Utility.GetDecimalFromRow(column, row) : 0;
+            if (value(sale, "MerchantFee") == 0 || value(payment, "MerchantFee") != 0 || value(payment, "MerchantFeePercent") != 0)
+                return false;
+            return ConfigNumber(sqlCommand, "CreditCardConfigValue.MerchantFee") == 0;
+        }
+
+        /// <summary>The host fee kept in the same share of the card total: fee × new total / old total, rounded half up.</summary>
+        private static decimal ScaleHostCardFee(decimal fee, decimal oldTotal, decimal newTotal)
+        {
+            if (oldTotal <= 0 || newTotal <= 0) return 0;
+            return Math.Round(fee * newTotal / oldTotal, 2, MidpointRounding.AwayFromZero);
+        }
+
+        private static decimal? RefundMerchantFee(SqlCommand sqlCommand, DataRow payment, DataRow sale, decimal newTendered, decimal newSvcFee)
+        {
+            Func<DataRow, string, decimal> value = (row, column) =>
+                row != null && row.Table.Columns.Contains(column) ? Utility.GetDecimalFromRow(column, row) : 0;
+
+            if (value(payment, "MerchantFee") == 0 && value(sale, "MerchantFee") == 0)
+                return null;
+
+            decimal amount = newTendered + newSvcFee + value(payment, "Gratuity");
+            decimal percent = value(payment, "MerchantFeePercent");
+            if (percent > 0)
+                return amount <= 0 ? 0 : Math.Round(amount * (percent / 100), 2);
+
+            // No rate stored on the payment (older rows): the POS falls back to the store rate, without the amount guard.
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = "if object_id('Configurations') is not null " +
+                "select top 1 ConfigurationValue from Configurations where ConfigurationName = 'CreditCardConfigValue.MerchantFee'";
+            decimal storeRate = Utility.GetDecimalFromObject(sqlCommand.ExecuteScalar());
+            return Math.Round(amount * (storeRate / 100), 2);
+        }
+
+        /// <summary>The JSON the POS refund screen stamps into SaleReceiptOriginalInfo (SaleReceipt_New.ConvertSaleMouleToString).</summary>
+        private static string BuildOriginalInfo(SqlCommand sqlCommand, DataRow receipt)
+        {
+            Func<string, decimal> money = column => receipt.Table.Columns.Contains(column) ? Utility.GetDecimalFromRow(column, receipt) : 0;
+            decimal taxAmountVAT = 0;
+            try
+            {
+                sqlCommand.Parameters.Clear();
+                sqlCommand.CommandText = "select sum(TaxAmount) from SaleReceiptDetails where SaleReceiptID = @id and TaxType = 1 and (Status <> 2 or ISNULL(ReturnCode, '') = '113')";
+                sqlCommand.Parameters.AddWithValue("@id", receipt["SaleReceiptID"]);
+                taxAmountVAT = Utility.GetDecimalFromObject(sqlCommand.ExecuteScalar());
+            }
+            catch (SqlException)
+            {
+                taxAmountVAT = 0; // older databases without TaxType
+            }
+            finally
+            {
+                sqlCommand.Parameters.Clear();
+            }
+
+            SaleReciptModule original = new SaleReciptModule
+            {
+                SaleReceiptNumber = Utility.GetStringFromRow("SaleReceiptNumber", receipt),
+                TotalAmount = money("TotalAmount"),
+                TotalDiscountAmount = money("TotalDiscountAmount"),
+                TaxAmount = money("TaxAmount"),
+                SalesOrderFee = money("SalesOrderFee"),
+                ServiceFee = money("ServiceFee"),
+                ServiceFeeTaxAmount = money("ServiceFeeTaxAmount"),
+                AreaFeeAmount = money("AreaFeeAmount"),
+                AreaFeeTaxAmount = money("AreaFeeTaxAmount"),
+                PartyServiceFeeAmount = money("PartyServiceFeeAmount"),
+                PartyServiceFeeTaxAmount = money("PartyServiceFeeTaxAmount"),
+                AutoGratuityAmount = money("AutoGratuityAmount"),
+                AutoGratuityTaxAmount = money("AutoGratuityTaxAmount"),
+                ExtraFeeAmount = money("ExtraFeeAmount"),
+                ExtraFeeTaxAmount = money("ExtraFeeTaxAmount"),
+                ServiceChargeTaxAmount = money("ServiceChargeTaxAmount"),
+                SVCFeeAmount = money("SVCFeePaidAmount"),
+                SVCFeeTaxAmount = money("SVCFeeTaxPaidAmount"),
+                CashDiscountAmount = money("CashDiscountPaidAmount"),
+                CashDiscountTaxAmount = money("CashDiscountTaxPaidAmount"),
+                TaxAmountVAT = taxAmountVAT,
+            };
+            return Newtonsoft.Json.JsonConvert.SerializeObject(original, Newtonsoft.Json.Formatting.Indented,
+                new Newtonsoft.Json.JsonSerializerSettings { DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore });
+        }
+
+        /// <summary>Same totals as UpdateBatchByBatchUnique, but inside the refund transaction.</summary>
+        private static void RecalculateBatch(SqlCommand sqlCommand, string merchantDb, string batchUnique)
+        {
+            string td = merchantDb + ".dbo.TransactionDetail";
+            // Same as UpdateBatchByBatchUnique: a batch with no transactions left is removed.
+            ExecuteLogged(sqlCommand, $@"
+if not exists (select 1 from {td} where BatchUnique = @b)
+begin
+    delete from {merchantDb}.dbo.Batch where BatchUnique = @b;
+    return;
+end;
+with t as (
+    select sum(case when (TranType = 'Sale' or TranType = 'PreAuthCapture') and TranStatus = 'ACTIVE' then Total else 0 end) - sum(case when TranType = 'Return' then Total else 0 end) as Total,
+           sum(case when (TranType = 'Sale' or TranType = 'PreAuthCapture') and TranStatus = 'ACTIVE' then SVCFeeForGratuity else 0 end) as TotalSVCFeeForTip,
+           sum(case when (TranType = 'Sale' or TranType = 'PreAuthCapture') and TranStatus = 'ACTIVE' then Amount - SVCFee else 0 end) as TotalSales,
+           sum(case when (TranType = 'Sale' or TranType = 'PreAuthCapture') and TranStatus = 'ACTIVE' then Gratuity else 0 end) as TotalTips,
+           sum(case when (TranType = 'Sale' or TranType = 'PreAuthCapture') and TranStatus = 'ACTIVE' then SVCFee else 0 end) - sum(case when TranType = 'Return' then SVCFee else 0 end) as TotalSVCFeeAmount,
+           sum(case when (TranType = 'Sale' or TranType = 'PreAuthCapture') and TranStatus = 'ACTIVE' then Total - MerchantFee else 0 end) - sum(case when TranType = 'Return' then Total else 0 end) as DepositAmount,
+           sum(case when (TranType = 'Sale' or TranType = 'PreAuthCapture') and TranStatus = 'ACTIVE' then MerchantFee else 0 end) as MerchantFeeAmount,
+           count(ID) as TicketCount
+      from {td} where BatchUnique = @b)
+update b set Total = t.Total, TotalSVCFeeForTip = t.TotalSVCFeeForTip, TotalSales = t.TotalSales, TotalTips = t.TotalTips,
+             TotalSVCFeeAmount = t.TotalSVCFeeAmount, DepositAmount = t.DepositAmount, MerchantFeeAmount = t.MerchantFeeAmount, Quantity = t.TicketCount
+  from {merchantDb}.dbo.Batch b with (ROWLOCK) cross join t
+ where b.BatchUnique = @b;
+declare @batchTotal money = (select Total from {merchantDb}.dbo.Batch where BatchUnique = @b);
+if @batchTotal is not null
+    update {td} with (ROWLOCK) set BatchTotal = @batchTotal where BatchUnique = @b and ISNULL(BatchTotal, -1) <> @batchTotal;", new SqlParameter("@b", batchUnique));
+        }
+
+        private static int ExecuteLoggedCount(SqlCommand sqlCommand, string sql, params SqlParameter[] parameters)
+        {
+            BLogicLogger.Error($"Run Script for {sqlCommand.Connection.Database} : {sql} [{string.Join(", ", parameters.Select(p => p.ParameterName + "=" + p.Value))}]");
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = sql;
+            sqlCommand.Parameters.AddRange(parameters);
+            int rows = sqlCommand.ExecuteNonQuery();
+            AuditLog.Statement(sqlCommand.Connection.Database, sql, parameters);
+            sqlCommand.Parameters.Clear();
+            return rows;
+        }
+
+
+        /// <summary>
+        /// Partial-quantity refund, done the way the POS does it: the original row keeps the remaining
+        /// quantity and the refunded share is saved as a copy with Status = 2 / ReturnCode = -113.
+        /// Its SaleReceiptDetailTaxDetails rows are split the same way.
+        /// </summary>
+        private void SplitRefundedQuantity(SqlCommand sqlCommand, ObjectValues item, bool hasTaxDetails, string refundGroupID)
+        {
+            DataTable dtDetail = LoadRows(sqlCommand, "select * from SaleReceiptDetails where SaleReceiptDetailID = @id", item.SaleReceiptDetailID);
+            if (dtDetail.Rows.Count == 0)
+                throw new Exception($"SaleReceiptDetail {item.SaleReceiptDetailID} not found.");
+
+            DataRow detail = dtDetail.Rows[0];
+            decimal quantity = Utility.GetDecimalFromRow("Quantity", detail);
+            decimal extendedPrice = Utility.GetDecimalFromRow("ExtendedPrice", detail);
+            decimal taxAmount = Utility.GetDecimalFromRow("TaxAmount", detail);
+            Guid refundedDetailID = Guid.NewGuid();
+            Dictionary<string, decimal> refundedFinals = SplitFinalColumns(detail, item, quantity, extendedPrice, taxAmount);
+
+            Dictionary<string, object> copy = new Dictionary<string, object>
+            {
+                ["SaleReceiptDetailID"] = refundedDetailID,
+                ["GroupID"] = refundGroupID,
+                ["Quantity"] = item.RefundQuantity,
+                ["ExtendedPrice"] = item.RefundExtendedPrice,
+                ["TaxAmount"] = item.RefundTaxAmount,
+                ["ReturnCode"] = "-113",
+                ["Status"] = "2",
+                ["LastModifyTime"] = DateTime.Now,
+            };
+            foreach (var final in refundedFinals)
+                copy[final.Key] = final.Value;
+            InsertCopy(sqlCommand, "SaleReceiptDetails", detail, copy);
+
+            List<SqlParameter> keep = new List<SqlParameter>
+            {
+                new SqlParameter("@q", quantity - item.RefundQuantity),
+                new SqlParameter("@e", extendedPrice - item.RefundExtendedPrice),
+                new SqlParameter("@t", taxAmount - item.RefundTaxAmount),
+                new SqlParameter("@id", detail["SaleReceiptDetailID"]),
+            };
+            string keepFinals = "";
+            foreach (var final in refundedFinals)
+            {
+                string p = "@f" + keep.Count;
+                keepFinals += $", [{final.Key}] = {p}";
+                keep.Add(new SqlParameter(p, Utility.GetDecimalFromRow(final.Key, detail) - final.Value));
+            }
+            ExecuteLogged(sqlCommand, $"update SaleReceiptDetails set Quantity = @q, ExtendedPrice = @e, TaxAmount = @t{keepFinals} where SaleReceiptDetailID = @id",
+                keep.ToArray());
+
+            if (!hasTaxDetails)
+                return;
+
+            // SaleReceiptID first: it is the indexed column, so only this ticket's rows are read.
+            DataTable dtTax = new DataTable();
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = "select * from SaleReceiptDetailTaxDetails where SaleReceiptID = @sid and SaleReceiptDetailID = @id";
+            sqlCommand.Parameters.AddWithValue("@sid", detail["SaleReceiptID"]);
+            sqlCommand.Parameters.AddWithValue("@id", detail["SaleReceiptDetailID"]);
+            using (SqlDataReader reader = sqlCommand.ExecuteReader())
+                dtTax.Load(reader);
+            sqlCommand.Parameters.Clear();
+            if (dtTax.Rows.Count == 0)
+                return;
+
+            // Split each tax line by the same share; when the lines add up to the row's tax, push the
+            // rounding cent onto the largest line so the copies add up to exactly what the UI showed.
+            decimal[] refundTax = new decimal[dtTax.Rows.Count];
+            decimal taxLinesTotal = 0, refundTaxTotal = 0;
+            int largest = 0;
+            for (int i = 0; i < dtTax.Rows.Count; i++)
+            {
+                decimal lineTax = Utility.GetDecimalFromRow("TaxAmount", dtTax.Rows[i]);
+                refundTax[i] = RefundMathPortion(lineTax, item);
+                taxLinesTotal += lineTax;
+                refundTaxTotal += refundTax[i];
+                if (Math.Abs(lineTax) > Math.Abs(Utility.GetDecimalFromRow("TaxAmount", dtTax.Rows[largest])))
+                    largest = i;
+            }
+            if (taxLinesTotal == taxAmount)
+                refundTax[largest] += item.RefundTaxAmount - refundTaxTotal;
+
+            for (int i = 0; i < dtTax.Rows.Count; i++)
+            {
+                DataRow line = dtTax.Rows[i];
+                decimal lineQuantity = Utility.GetDecimalFromRow("Quantity", line);
+                decimal lineExtended = Utility.GetDecimalFromRow("ExtendedPrice", line);
+                decimal lineTax = Utility.GetDecimalFromRow("TaxAmount", line);
+
+                decimal refundLineQuantity = lineQuantity == quantity ? item.RefundQuantity : Math.Round(lineQuantity * item.RefundPart / item.RefundWhole, 2, MidpointRounding.AwayFromZero);
+                decimal refundLineExtended = lineExtended == extendedPrice ? item.RefundExtendedPrice : RefundMathPortion(lineExtended, item);
+
+                InsertCopy(sqlCommand, "SaleReceiptDetailTaxDetails", line, new Dictionary<string, object>
+                {
+                    ["SaleReceiptDetailTaxDetailID"] = Guid.NewGuid(),
+                    ["SaleReceiptDetailID"] = refundedDetailID,
+                    ["Quantity"] = refundLineQuantity,
+                    ["ExtendedPrice"] = refundLineExtended,
+                    ["TaxAmount"] = refundTax[i],
+                    ["ReturnCode"] = "-113",
+                    ["Status"] = "2",
+                    ["LastModifyTime"] = DateTime.Now,
+                });
+
+                ExecuteLogged(sqlCommand, "update SaleReceiptDetailTaxDetails set Quantity = @q, ExtendedPrice = @e, TaxAmount = @t where SaleReceiptDetailTaxDetailID = @id",
+                    new SqlParameter("@q", lineQuantity - refundLineQuantity),
+                    new SqlParameter("@e", lineExtended - refundLineExtended),
+                    new SqlParameter("@t", lineTax - refundTax[i]),
+                    new SqlParameter("@id", line["SaleReceiptDetailTaxDetailID"]));
+            }
+        }
+
+        /// <summary>The Final* report columns of SaleReceiptDetails (totals per line) that a split must share out.</summary>
+        private static readonly string[] FinalColumns = { "FinalQuantity", "FinalDiscountAmount", "FinalCashDiscount", "FinalCoinDiscount",
+            "FinalTaxAmount", "FinalTotalSales", "FinalGrossSales", "FinalNetSales", "FinalNetSalesTax" };
+
+        /// <summary>
+        /// Refunded share of each Final* column. Values that equal the row's quantity / price / tax / price+tax
+        /// take exactly the refunded share of those, so the split row stays consistent with itself.
+        /// </summary>
+        private static Dictionary<string, decimal> SplitFinalColumns(DataRow row, ObjectValues item, decimal quantity, decimal extendedPrice, decimal taxAmount)
+        {
+            Dictionary<string, decimal> parts = new Dictionary<string, decimal>();
+            foreach (string name in FinalColumns)
+            {
+                if (!row.Table.Columns.Contains(name) || row[name] == DBNull.Value)
+                    continue;
+
+                decimal value = Utility.GetDecimalFromRow(name, row);
+                decimal part;
+                if (name == "FinalQuantity")
+                    part = value == quantity ? item.RefundQuantity : Math.Round(value * item.RefundPart / item.RefundWhole, 2, MidpointRounding.AwayFromZero);
+                else if (value == extendedPrice + taxAmount)
+                    part = item.RefundExtendedPrice + item.RefundTaxAmount;
+                else if (value == extendedPrice)
+                    part = item.RefundExtendedPrice;
+                else if (value == taxAmount)
+                    part = item.RefundTaxAmount;
+                else
+                    part = RefundMathPortion(value, item);
+                parts[name] = part;
+            }
+            return parts;
+        }
+
+        private static decimal RefundMathPortion(decimal value, ObjectValues item)
+        {
+            return SaleReceipt.RefundMath.Portion(value, item.RefundPart, item.RefundWhole);
+        }
+
+        private static DataTable LoadRows(SqlCommand sqlCommand, string sql, object id)
+        {
+            DataTable table = new DataTable();
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = sql;
+            sqlCommand.Parameters.AddWithValue("@id", id ?? DBNull.Value);
+            using (SqlDataReader reader = sqlCommand.ExecuteReader())
+                table.Load(reader);
+            sqlCommand.Parameters.Clear();
+            return table;
+        }
+
+        private static void ExecuteLogged(SqlCommand sqlCommand, string sql, params SqlParameter[] parameters)
+        {
+            BLogicLogger.Error($"Run Script for {sqlCommand.Connection.Database} : {sql} [{string.Join(", ", parameters.Select(p => p.ParameterName + "=" + p.Value))}]");
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = sql;
+            sqlCommand.Parameters.AddRange(parameters);
+            sqlCommand.ExecuteNonQuery();
+            AuditLog.Statement(sqlCommand.Connection.Database, sql, parameters);
+            sqlCommand.Parameters.Clear();
+        }
+
+        /// <summary>
+        /// Inserts a copy of <paramref name="source"/> (a "select *" row) with some columns overridden.
+        /// Identity, computed and rowversion columns are left to SQL Server; overrides for columns the
+        /// table does not have are ignored, so older POS databases work too.
+        /// </summary>
+        private static void InsertCopy(SqlCommand sqlCommand, string table, DataRow source, IDictionary<string, object> overrides)
+        {
+            HashSet<string> skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            sqlCommand.Parameters.Clear();
+            sqlCommand.CommandText = "select c.name from sys.columns c where c.object_id = OBJECT_ID(@t) " +
+                "and (c.is_identity = 1 or c.is_computed = 1 or TYPE_NAME(c.system_type_id) = 'timestamp')";
+            sqlCommand.Parameters.AddWithValue("@t", table);
+            using (SqlDataReader reader = sqlCommand.ExecuteReader())
+                while (reader.Read())
+                    skip.Add(reader.GetString(0));
+            sqlCommand.Parameters.Clear();
+
+            Dictionary<string, object> values = new Dictionary<string, object>(overrides, StringComparer.OrdinalIgnoreCase);
+            List<string> columns = new List<string>();
+            List<string> names = new List<string>();
+            List<SqlParameter> parameters = new List<SqlParameter>();
+            foreach (DataColumn column in source.Table.Columns)
+            {
+                if (skip.Contains(column.ColumnName))
+                    continue;
+
+                object value = values.TryGetValue(column.ColumnName, out object v) ? ConvertForColumn(v, column.DataType) : source[column];
+                SqlParameter parameter = new SqlParameter("@p" + parameters.Count, value ?? DBNull.Value);
+                if (column.DataType == typeof(byte[]))
+                    parameter.SqlDbType = SqlDbType.VarBinary;
+                columns.Add("[" + column.ColumnName + "]");
+                names.Add(parameter.ParameterName);
+                parameters.Add(parameter);
+            }
+
+            ExecuteLogged(sqlCommand, $"insert into {table} ({string.Join(", ", columns)}) values ({string.Join(", ", names)})", parameters.ToArray());
+        }
+
+        private static object ConvertForColumn(object value, Type type)
+        {
+            if (value == null || value == DBNull.Value)
+                return DBNull.Value;
+            if (type == typeof(Guid))
+                return value is Guid ? value : new Guid(value.ToString());
+            if (type == typeof(string))
+                return value is Guid g ? g.ToString() : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
+            return Convert.ChangeType(value, type, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Adds an Open Price / Negative Price item (no tax) to a finished ticket and moves the chosen payment by the
+        /// same amount. For a card payment the Merchant TransactionDetail follows and an open batch is recalculated.
+        /// Everything (POS, Merchant, audit row) is one transaction; a deadlock or long lock wait rolls it back and
+        /// runs it again.
+        /// </summary>
+        public void AddSpecialItem()
+        {
+            try
+            {
+                SqlSafety.RunWithRetry(AddSpecialItemOnce);
+                IsSuccess = true;
+            }
+            catch (Exception ex) when (SqlSafety.IsBusy(ex))
+            {
+                ErrorMessage = SqlSafety.BusyMessage;
+                BLogicLogger.Exception("AddSpecialItem gave up after retries", ex);
+            }
+            catch (Exception ex)
+            {
+                ErrorMessage = ex.Message;
+                BLogicLogger.Exception("AddSpecialItem in ProcessForm", ex);
+            }
+            finally
+            {
+                AuditLog.EndCapture();
+            }
+        }
+
+        private void AddSpecialItemOnce()
+        {
+            SpecialItemValues values = requestModel.specialItemValues;
+            string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
+
+            using (SqlConnection pos = new SqlConnection(Helper.BLOGICPOS7_Connection))
+            {
+                pos.Open();
+                SqlSafety.PrepareTransactionalSession(pos);
+                using (SqlTransaction posTransaction = pos.BeginTransaction())
+                using (SqlCommand posCommand = pos.CreateCommand())
+                {
+                    posCommand.Transaction = posTransaction;
+                    AuditLog.BeginCapture();
+
+                    DataTable dtReceipt = LoadRows(posCommand, "select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", values.SaleReceiptID);
+                    DataTable dtItem = LoadRows(posCommand, "select * from Items where ItemID = @id", values.ItemID);
+                    DataTable dtPayment = LoadRows(posCommand, "select * from SaleReceiptPaymentDetails with (UPDLOCK, ROWLOCK) where SaleReceiptPaymentDetailID = @id", values.SaleReceiptPaymentDetailID);
+                    // An existing item line of the ticket is the template, so every POS column gets a sensible value.
+                    DataTable dtTemplate = LoadRows(posCommand, "select top 1 * from SaleReceiptDetails where SaleReceiptID = @id and ISNULL(PriceInitial,'') in ('','P') " +
+                        "order by case when Status = 2 then 1 else 0 end, Range", values.SaleReceiptID);
+
+                    if (dtReceipt.Rows.Count == 0) throw new Exception("Ticket not found.");
+                    if (dtItem.Rows.Count == 0) throw new Exception("Special item not found.");
+                    if (dtPayment.Rows.Count == 0) throw new Exception("Payment not found.");
+                    if (dtTemplate.Rows.Count == 0) throw new Exception("The ticket has no item line to copy from.");
+
+                    DataRow receipt = dtReceipt.Rows[0];
+                    DataRow payment = dtPayment.Rows[0];
+                    decimal amount = values.Amount;
+                    decimal newTendered = Utility.GetDecimalFromRow("AmountTendered", payment) + amount;
+                    if (newTendered < 0)
+                        throw new Exception("The payment amount cannot go below zero.");
+
+                    // Card payment: read (and lock) the Merchant transaction before writing anything.
+                    DataRow sale = null;
+                    string cardTransactionID = Utility.GetStringFromRow("CreditCardTransactionID", payment);
+                    if (Utility.GetIntFromRow("PaymentMethodID", payment) == 2 && !string.IsNullOrWhiteSpace(cardTransactionID))
+                    {
+                        DataTable dtTransaction = LoadRows(posCommand, $"select * from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where ID = @id", cardTransactionID);
+                        sale = dtTransaction.Rows.Count > 0 ? dtTransaction.Rows[0] : null;
+                    }
+                    object before = new
+                    {
+                        Ticket = AuditLog.Pick(receipt, "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "PaidAmount", "TotalQuantity"),
+                        Payment = AuditLog.Pick(payment, "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "CreditCardTransactionID"),
+                        CardTransaction = AuditLog.Pick(sale, "ID", "Number", "TranType", "Amount", "Total", "AuthorizeAmount", "TotalAmount", "BatchUnique", "BatchTotal"),
+                    };
+
+                    posCommand.Parameters.Clear();
+                    posCommand.CommandText = "select ISNULL(MAX(Range), -1) from SaleReceiptDetails where SaleReceiptID = @id";
+                    posCommand.Parameters.AddWithValue("@id", values.SaleReceiptID);
+                    int nextRange = Convert.ToInt32(posCommand.ExecuteScalar()) + 1;
+                    posCommand.Parameters.Clear();
+
+                    DateTime now = DateTime.Now;
+                    DataRow template = dtTemplate.Rows[0];
+                    Dictionary<string, object> newLine = BuildSpecialItemLine(template, dtItem.Rows[0], values, nextRange, now);
+                    InsertCopy(posCommand, "SaleReceiptDetails", template, newLine);
+
+                    // Ticket totals
+                    decimal newTotal = Utility.GetDecimalFromRow("TotalAmount", receipt) + amount;
+                    List<SqlParameter> receiptParams = new List<SqlParameter>
+                    {
+                        new SqlParameter("@total", newTotal),
+                        new SqlParameter("@paid", Utility.GetDecimalFromRow("PaidAmount", receipt) + amount),
+                        new SqlParameter("@id", receipt["SaleReceiptID"]),
+                    };
+                    string receiptSet = "TotalAmount = @total, PaidAmount = @paid";
+                    if (receipt.Table.Columns.Contains("TotalQuantity"))
+                        receiptSet += ", TotalQuantity = ISNULL(TotalQuantity, 0) + 1";
+                    if (receipt.Table.Columns.Contains("DetailSummary"))
+                    {
+                        string detailSummary = Utility.GetStringFromRow("DetailSummary", receipt);
+                        string line = $"(1) {values.ItemName}";
+                        receiptSet += ", DetailSummary = @summary";
+                        receiptParams.Add(new SqlParameter("@summary", string.IsNullOrWhiteSpace(detailSummary) ? line : detailSummary + ", " + line));
+                    }
+                    if (receipt.Table.Columns.Contains("LastModifyDateTime"))
+                    {
+                        receiptSet += ", LastModifyDateTime = @now";
+                        receiptParams.Add(new SqlParameter("@now", now));
+                    }
+                    ExecuteLogged(posCommand, $"update SaleReceipts set {receiptSet} where SaleReceiptID = @id", receiptParams.ToArray());
+
+                    // Payment moves by the same amount
+                    ExecuteLogged(posCommand, "update SaleReceiptPaymentDetails set AmountTendered = @a where SaleReceiptPaymentDetailID = @id",
+                        new SqlParameter("@a", newTendered),
+                        new SqlParameter("@id", payment["SaleReceiptPaymentDetailID"]));
+
+                    // Card payment: the Merchant transaction follows (Sale and PreAuth alike), then its open batch
+                    if (sale != null)
+                    {
+                        decimal oldAmount = Utility.GetDecimalFromRow("Amount", sale);
+                        List<SqlParameter> tranParams = new List<SqlParameter>
+                        {
+                            new SqlParameter("@amount", oldAmount + amount),
+                            new SqlParameter("@total", Utility.GetDecimalFromRow("Total", sale) + amount),
+                            new SqlParameter("@id", sale["ID"]),
+                        };
+                        string tranSet = "Amount = @amount, Total = @total";
+                        if (sale.Table.Columns.Contains("AuthorizeAmount") && Utility.GetDecimalFromRow("AuthorizeAmount", sale) == oldAmount)
+                            tranSet += ", AuthorizeAmount = @amount";
+                        if (sale.Table.Columns.Contains("TotalAmount"))
+                        {
+                            tranSet += ", TotalAmount = @ticketTotal";
+                            tranParams.Add(new SqlParameter("@ticketTotal", newTotal));
+                        }
+                        ExecuteLogged(posCommand, $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set {tranSet} where ID = @id", tranParams.ToArray());
+
+                        string batchUnique = Utility.GetStringFromRow("BatchUnique", sale);
+                        if (!string.IsNullOrWhiteSpace(batchUnique))
+                            RecalculateBatch(posCommand, merchantDb, batchUnique);
+                    }
+
+                    // Audit row, in the same transaction
+                    DataRow saleAfter = sale == null ? null
+                        : LoadRows(posCommand, $"select * from {merchantDb}.dbo.TransactionDetail where ID = @id", cardTransactionID).Rows.Cast<DataRow>().FirstOrDefault();
+                    object after = new
+                    {
+                        Ticket = AuditLog.Pick(LoadRows(posCommand, "select * from SaleReceipts where SaleReceiptID = @id", values.SaleReceiptID).Rows[0],
+                            "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "PaidAmount", "TotalQuantity"),
+                        Payment = AuditLog.Pick(LoadRows(posCommand, "select * from SaleReceiptPaymentDetails where SaleReceiptPaymentDetailID = @id", values.SaleReceiptPaymentDetailID).Rows[0],
+                            "SaleReceiptPaymentDetailID", "PaymentMethodID", "AmountTendered", "CreditCardTransactionID"),
+                        CardTransaction = AuditLog.Pick(saleAfter, "ID", "Number", "TranType", "Amount", "Total", "AuthorizeAmount", "TotalAmount", "BatchUnique", "BatchTotal"),
+                        NewLine = new { SaleReceiptDetailID = newLine["SaleReceiptDetailID"], Description = values.ItemName, ItemID = values.ItemID, Price = amount, Range = nextRange },
+                    };
+                    string summary = $"Added {values.ItemName} ({Utility.ConvertDecimalToMoneyString(amount)}, no tax); payment {payment["SaleReceiptPaymentDetailID"]} " +
+                        $"{Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("AmountTendered", payment))} -> {Utility.ConvertDecimalToMoneyString(newTendered)}" +
+                        (sale != null ? $", card transaction {Utility.GetStringFromRow("Number", sale)}" : "");
+                    AuditLog.Write(posCommand, "Add special item", receipt["SaleReceiptID"], receipt["SaleReceiptNumber"], summary, before, after, AuditLog.EndCapture());
+
+                    posTransaction.Commit();
+                }
+            }
+        }
+
+        /// <summary>Column values for the new special-item line, overriding what is copied from the template line.</summary>
+        private static Dictionary<string, object> BuildSpecialItemLine(DataRow template, DataRow item, SpecialItemValues values, int range, DateTime now)
+        {
+            Dictionary<string, object> line = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            Func<string, object> fromItem = name => item.Table.Columns.Contains(name) ? item[name] : DBNull.Value;
+
+            // Nothing about discounts, commissions, weights or "price before X" carries over from the template line.
+            foreach (DataColumn column in template.Table.Columns)
+            {
+                bool numeric = column.DataType == typeof(decimal) || column.DataType == typeof(double) || column.DataType == typeof(float)
+                    || column.DataType == typeof(int) || column.DataType == typeof(short) || column.DataType == typeof(long) || column.DataType == typeof(byte);
+                if (numeric && System.Text.RegularExpressions.Regex.IsMatch(column.ColumnName, "Discount|Commission|ServiceFee|Before|Redeem|Weight|MarkDown|OpenPriceValue",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    line[column.ColumnName] = 0;
+            }
+
+            line["SaleReceiptDetailID"] = Guid.NewGuid();
+            line["ItemID"] = item["ItemID"];
+            line["Description"] = values.ItemName;
+            foreach (string name in new[] { "Description2", "Description3", "Comments", "ReasonComment", "Attribute", "Size", "RefSaleReceiptDetailID",
+                "EBTPaid", "BulkID", "BulkGroupID", "MMID", "MMGroupID", "TPID", "DiscountCode", "CategoryDiscountType", "MMLeastExpensiveDiscountType" })
+            {
+                if (template.Table.Columns.Contains(name))
+                    line[name] = template.Table.Columns[name].DataType == typeof(string) ? (object)"" : DBNull.Value;
+            }
+            line["DescriptionChinese"] = fromItem("DescriptionChinese");
+            line["ShortDescription"] = fromItem("ShortDescription");
+            line["Lookup_Code"] = fromItem("LookupCode");
+            line["ItemUnitCost"] = fromItem("ItemCost");
+            line["ItemGroupID"] = fromItem("ItemGroupID");
+            line["EBTType"] = fromItem("EBTType");
+            line["InventoryUpdatable"] = false;
+
+            foreach (string name in new[] { "Quantity", "QtyPerItem", "FinalQuantity", "QuantityKDS" })
+                line[name] = 1;
+            line["QuantitySold"] = 0;
+
+            foreach (string name in new[] { "Price", "RegularPrice", "DualPrice", "PriceCash", "PriceCC", "ExtendedPrice",
+                "FinalTotalSales", "FinalGrossSales", "FinalNetSales", "FinalNetSalesTax" })
+                line[name] = values.Amount;
+
+            // Special items are added without tax; TaxCodeID stays as on the template, like the POS does for non-taxable lines.
+            line["Taxable"] = false;
+            line["TaxRate"] = 0;
+            line["TaxAmount"] = 0;
+            line["FinalTaxAmount"] = 0;
+
+            line["GroupID"] = Guid.NewGuid().ToString();
+            line["Range"] = range;
+            line["KDSIDDetail"] = Guid.NewGuid();
+            line["PriceInitial"] = DBNull.Value;
+            line["ReturnCode"] = DBNull.Value;
+            line["ModifierLevelID"] = DBNull.Value;
+            line["ModifierType"] = "Normal";
+            if (Utility.GetIntFromRow("Status", template) == 2)
+                line["Status"] = 0;
+            foreach (string name in new[] { "IsCompItem", "IsDeposit", "IsSplitItems", "IsModifierCombine", "IsOverwritePrintModifier", "MMIsApplyItem",
+                "IsLockDiscount", "IsManualWeight" })
+                line[name] = false;
+            line["TPStatus"] = 0;
+            line["HoldMinutes"] = 0;
+            foreach (string name in new[] { "LastModifyTime", "OrderDateTime", "StampDateTime", "HoldDateTime", "KDSDoneDateTime", "COMPDateTime", "TPTime" })
+                line[name] = now;
+
+            return line;
         }
 
         public async Task UpdateServiceChargeBySaleReceiptID()
@@ -3347,6 +5214,14 @@ namespace ThirdPartyTool
                     sqlCommand.Connection = conn;
                     sqlCommand.CommandType = CommandType.Text;
 
+                    // One transaction for the whole update (POS, Merchant, batch); every Dapper call below joins it.
+                    SqlSafety.PrepareTransactionalSession(conn);
+                    dapperTx = conn.BeginTransaction();
+                    sqlCommand.Transaction = dapperTx;
+                    AuditLog.BeginCapture();
+                    string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
+                    object chargesBefore = ServiceChargeSnapshot(sqlCommand, merchantDb);
+
                     int _svcFeeType = 0;
                     decimal _svcFee = 0;
                     decimal _merchantFee = 0;
@@ -3361,7 +5236,7 @@ namespace ThirdPartyTool
                         " where ConfigurationName in ('CreditCardConfigValue.SVCFee', 'CreditCardConfigValue.SVCFeeType', 'CreditCardConfigValue.MerchantFee', 'CreditCardConfigValue.CashDiscount', " +
                         " 'CreditCardConfigValue.TaxIncludeInSVCFee','CreditCardConfigValue.ApplyCustomFeeWhenPurchaseGiftCard','CreditCardConfigValue.DualPricePercent','SystemConfigValue.EnableDualPrice')";
 
-                    var configuratios = await conn.QueryAsync<Models.ConfigurationsEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+                    var configuratios = await conn.QueryAsync<Models.ConfigurationsEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
 
                     foreach (var item in configuratios)
                     {
@@ -3405,22 +5280,22 @@ namespace ThirdPartyTool
                     await UpdateServiceChargesForSaleReceipts(conn, ServiceChargeType.AutoServiceFee);
 
                     sql = $@"select * from SaleReceipts where SaleReceiptID = '{requestModel.serviceChargesValues.SaleReceiptID}'";
-                    var saleEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+                    var saleEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
 
                     sql = $@"select * from SaleReceiptPaymentDetails where SaleReceiptID = '{requestModel.serviceChargesValues.SaleReceiptID}'";
-                    var paymentEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptPaymentDetailEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+                    var paymentEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptPaymentDetailEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
 
                     int cashAdjust = 1;
                     if (_EnableDualPrice == "1" && _DualPricePercent > 0)
                     {
                         sql = $"select IsDualPrice from PaymentMethods where PaymentMethodID = '{paymentEntity.PaymentMethodID}'";
-                        var tempResult = await conn.QueryFirstOrDefaultAsync<PaymentMethodEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+                        var tempResult = await conn.QueryFirstOrDefaultAsync<PaymentMethodEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
                         cashAdjust = tempResult.IsDualPrice ? 2 : 1;
                     }
                     else
                     {
                         sql = $"select CashAdjust from PaymentMethods where PaymentMethodID = '{paymentEntity.PaymentMethodID}'";
-                        var tempResult = await conn.QueryFirstOrDefaultAsync<PaymentMethodEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+                        var tempResult = await conn.QueryFirstOrDefaultAsync<PaymentMethodEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
                         cashAdjust = tempResult.CashAdjust;
                     }
 
@@ -3507,7 +5382,7 @@ namespace ThirdPartyTool
                     if (!string.IsNullOrWhiteSpace(paymentEntity.CreditCardTransactionID))
                     {
                         sql = $@"select * from {Helper.Merchant_Name}.dbo.TransactionDetail where ID = '{paymentEntity.CreditCardTransactionID}'";
-                        var transactionDetailEntity = await conn.QueryFirstOrDefaultAsync<TransactionDetailEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+                        var transactionDetailEntity = await conn.QueryFirstOrDefaultAsync<TransactionDetailEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
 
                         if (transactionDetailEntity != null)
                         {
@@ -3524,10 +5399,15 @@ namespace ThirdPartyTool
                             await RunQueryUpdateAsync(conn, sql);
 
                             if (!string.IsNullOrWhiteSpace(transactionDetailEntity.BatchUnique))
-                                UpdateBatchByBatchUnique(transactionDetailEntity.BatchUnique);
+                                RecalculateBatch(sqlCommand, merchantDb, transactionDetailEntity.BatchUnique);
                         }
 
                     }
+
+                    AuditLog.Write(sqlCommand, AuditLog.ActionName("UpdateServiceChargeBySaleReceiptID"), requestModel.serviceChargesValues.SaleReceiptID, saleEntity.SaleReceiptNumber,
+                        $"Service charges updated on ticket #{saleEntity.SaleReceiptNumber}: total {Utility.ConvertDecimalToMoneyString(saleEntity.TotalAmount)}",
+                        chargesBefore, ServiceChargeSnapshot(sqlCommand, merchantDb), AuditLog.EndCapture());
+                    dapperTx.Commit();
                 }
 
                 IsSuccess = true;
@@ -3535,7 +5415,14 @@ namespace ThirdPartyTool
             }
             catch (Exception ex)
             {
+                ErrorMessage = SqlSafety.IsBusy(ex) ? SqlSafety.BusyMessage : $"Updating the service charges failed, nothing was changed.{Environment.NewLine}{ex.Message}";
                 BLogicLogger.Exception("UpdateServiceChargeBySaleReceiptID in ProcessFormAsync", ex);
+            }
+            finally
+            {
+                dapperTx?.Dispose(); // rolls back when not committed
+                dapperTx = null;
+                AuditLog.EndCapture();
             }
         }
 
@@ -3754,17 +5641,23 @@ namespace ThirdPartyTool
             try
             {
                 BLogicLogger.Error($"Run Script for {conn.Database} : {sql}");
-                var result = await conn.ExecuteAsync(sql, parameters, null, 180, System.Data.CommandType.Text);
+                var result = await conn.ExecuteAsync(SqlSafety.LowPriority + sql, parameters, dapperTx, 180, System.Data.CommandType.Text);
 
                 if (result < 0)
                 {
                     ErrorMessage = $"Something went wrong while run script update.{Environment.NewLine}Please try contact TruongDS.";
                     BLogicLogger.Exception("RunQueryUpdateAsync in ProcessForm", null, new System.Collections.Generic.List<object>() { sql, parameters });
                 }
+                else
+                {
+                    AuditLog.Statement(conn.Database, sql + AuditLog.DapperParams(parameters), null, AuditAction(), AuditSaleReceiptID());
+                }
             }
             catch (Exception ex)
             {
                 BLogicLogger.Exception("RunQueryUpdateAsync in ProcessForm", ex, new List<object>() { sql, parameters });
+                if (dapperTx != null)
+                    throw; // inside a transaction a failed statement must stop (and roll back) the whole action
             }
 
         }
@@ -3772,10 +5665,10 @@ namespace ThirdPartyTool
         private async Task UpdateServiceChargesForSaleReceipts(SqlConnection conn, ServiceChargeType serviceChargeType)
         {
             string sql = $@"select * from SaleReceipts where SaleReceiptID = '{requestModel.serviceChargesValues.SaleReceiptID}'";
-            var saleReceiptEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+            var saleReceiptEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
 
             sql = $@"select * from SaleReceiptPaymentDetails where SaleReceiptID = '{requestModel.serviceChargesValues.SaleReceiptID}'";
-            var saleReceiptPaymentDetailEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptPaymentDetailEntity>(sql, null, null, 180, System.Data.CommandType.Text);
+            var saleReceiptPaymentDetailEntity = await conn.QueryFirstOrDefaultAsync<SaleReceiptPaymentDetailEntity>(sql, null, dapperTx, 180, System.Data.CommandType.Text);
 
             decimal new_ServiceChargeAmount = 0;
             decimal new_ServiceChargeTaxAmount = 0;
@@ -4108,32 +6001,30 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>Update shift opening / closing amount, in one transaction with its audit row.</summary>
         public async Task UpdateShift()
         {
-            try
+            await Task.Run(() => RunTicketTransaction(AuditLog.ActionName("UpdateShift"), (sqlCommand, merchantDb) =>
             {
-
-                using (SqlCommand sqlCommand = new SqlCommand())
-                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+                DataTable shift = Query(sqlCommand, $"select ShiftID, OpeningAmount, ClosingAmount, OpeningTime from Shift with (UPDLOCK, ROWLOCK) where ShiftID = '{requestModel.ShiftID}'");
+                if (shift.Rows.Count == 0)
                 {
-                    if (conn.State == ConnectionState.Closed)
-                        conn.Open();
-
-                    sqlCommand.Connection = conn;
-                    sqlCommand.CommandType = CommandType.Text;
-
-                    string sql = $"update Shift set OpeningAmount = '{requestModel.OpeningAmount}', ClosingAmount = '{requestModel.ClosingAmount}' where ShiftID = '{requestModel.ShiftID}'";
-
-                    await RunQueryUpdateAsync(conn, sql);
+                    ErrorMessage = "Shift not found.";
+                    return null;
                 }
 
-                IsSuccess = true;
+                RunQueryUpdate(sqlCommand, $"update Shift set OpeningAmount = '{requestModel.OpeningAmount}', ClosingAmount = '{requestModel.ClosingAmount}' where ShiftID = '{requestModel.ShiftID}'");
 
-            }
-            catch (Exception ex)
-            {
-                BLogicLogger.Exception("UpdateServiceChargeBySaleReceiptID in ProcessFormAsync", ex);
-            }
+                DataRow before = shift.Rows[0];
+                return new TxResult
+                {
+                    Summary = $"Shift {requestModel.ShiftID} ({Utility.GetDateTimeFromRow("OpeningTime", before):MM/dd/yyyy HH:mm}): opening " +
+                        $"{Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("OpeningAmount", before))} -> {Utility.ConvertDecimalToMoneyString(requestModel.OpeningAmount)}, closing " +
+                        $"{Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("ClosingAmount", before))} -> {Utility.ConvertDecimalToMoneyString(requestModel.ClosingAmount)}",
+                    Before = AuditLog.Pick(before, "ShiftID", "OpeningAmount", "ClosingAmount"),
+                    After = new { requestModel.ShiftID, requestModel.OpeningAmount, requestModel.ClosingAmount },
+                };
+            }));
         }
 
         private void ReCalculateServiceChargesInSaleReceiptPaymentDetails()
