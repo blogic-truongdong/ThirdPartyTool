@@ -3314,9 +3314,14 @@ namespace ThirdPartyTool
                         // Like the POS refund: AmountTendered becomes what is still paid and the change is cleared.
                         decimal newTendered = paymentPaid - ticketDrop;
                         // Card fee recalculated like the POS refund; the payment and the card row keep the same value.
-                        decimal? newFee = before.IsCard
+                        // A card fee the POS never worked out (no rate on the payment or in the store, nothing on the payment)
+                        // was set by the web host on the card row (online orders keyed in carry a share of the total there).
+                        // The POS formula would give 0: scale the host's fee with the card total instead, payment left alone.
+                        bool hostCardFee = before.IsCard && IsHostCardFee(sqlCommand, payment, sale);
+                        decimal? newFee = before.IsCard && !hostCardFee
                             ? RefundMerchantFee(sqlCommand, payment, sale, newTendered, fees != null ? fees.SvcNew : RowValue(payment, "SVCFeeAmount"))
                             : null;
+                        decimal? newHostFee = null;
                         bool paymentHasFee = payment.Table.Columns.Contains("MerchantFee");
                         string paymentSet = "AmountTendered = @a";
                         List<SqlParameter> paymentParams = new List<SqlParameter>
@@ -3367,6 +3372,11 @@ namespace ThirdPartyTool
                             follow("TotalAmount", Utility.GetDecimalFromRow("TotalAmount", sale) - ticketDrop);
                             if (newFee.HasValue)
                                 follow("MerchantFee", newFee.Value);
+                            if (hostCardFee)
+                            {
+                                newHostFee = ScaleHostCardFee(Utility.GetDecimalFromRow("MerchantFee", sale), oldTotal, newSaleTotal);
+                                follow("MerchantFee", newHostFee.Value);
+                            }
                             if (fees != null && fees.HasCharges)
                             {
                                 // UpdateTransactionDetailForRefund: the service charges before tax (written even when empty, like the POS).
@@ -3465,6 +3475,11 @@ namespace ThirdPartyTool
                                 if (after.Sale.Table.Columns.Contains("MerchantFee") && after.Sale["MerchantFee"] != DBNull.Value)
                                     expect("Card merchant fee = payment merchant fee", Utility.GetDecimalFromRow("MerchantFee", after.Sale), Utility.GetDecimalFromRow("MerchantFee", after.Payment));
                             }
+                            if (newHostFee.HasValue)
+                            {
+                                expect("Card merchant fee (set by the web host, scaled with the total)", Utility.GetDecimalFromRow("MerchantFee", after.Sale), newHostFee.Value);
+                                expect("Payment merchant fee (the POS has none)", RowValue(after.Payment, "MerchantFee"), 0);
+                            }
                         }
                         foreach (var regrouped in refundGroupIds)
                         {
@@ -3507,7 +3522,9 @@ namespace ThirdPartyTool
                             (fees != null ? $"; ticket {Utility.ConvertDecimalToMoneyString(fees.TotalOld)} -> {Utility.ConvertDecimalToMoneyString(fees.TotalNew)}" : "") +
                             (fees != null && fees.HasCardFees ? $"; SVC fee {Utility.ConvertDecimalToMoneyString(fees.SvcOld)} -> {Utility.ConvertDecimalToMoneyString(fees.SvcNew)}, " +
                                 $"cash discount {Utility.ConvertDecimalToMoneyString(fees.CdOld)} -> {Utility.ConvertDecimalToMoneyString(fees.CdNew)}" : "") +
-                            (fees != null && fees.HasCharges ? $"; service charges now {Utility.ConvertDecimalToMoneyString(fees.Charges.Total)} + tax {Utility.ConvertDecimalToMoneyString(fees.Charges.Tax)}" : "");
+                            (fees != null && fees.HasCharges ? $"; service charges now {Utility.ConvertDecimalToMoneyString(fees.Charges.Total)} + tax {Utility.ConvertDecimalToMoneyString(fees.Charges.Tax)}" : "") +
+                            (newHostFee.HasValue ? $"; card merchant fee set by the web host {Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("MerchantFee", sale))} -> " +
+                                $"{Utility.ConvertDecimalToMoneyString(newHostFee.Value)} (scaled with the card total)" : "");
                         AuditLog.Write(sqlCommand, "Refund items", receipt["SaleReceiptID"], receipt["SaleReceiptNumber"], summary,
                             snapshot(before), snapshot(after), AuditLog.EndCapture());
 
@@ -4591,6 +4608,27 @@ namespace ThirdPartyTool
         private static decimal ConfigNumber(SqlCommand cmd, string name)
         {
             return decimal.TryParse(ConfigText(cmd, name), System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out decimal value) ? value : 0;
+        }
+
+        /// <summary>
+        /// True when the card row carries a merchant fee the POS did not work out: the payment has no fee and no rate,
+        /// and the store rate is 0. Seen on online orders (Merchant IsPhone, keyed in), where the web host writes
+        /// 3.846% of the card total; the POS formula would wrongly give 0 for them.
+        /// </summary>
+        private static bool IsHostCardFee(SqlCommand sqlCommand, DataRow payment, DataRow sale)
+        {
+            Func<DataRow, string, decimal> value = (row, column) =>
+                row != null && row.Table.Columns.Contains(column) ? Utility.GetDecimalFromRow(column, row) : 0;
+            if (value(sale, "MerchantFee") == 0 || value(payment, "MerchantFee") != 0 || value(payment, "MerchantFeePercent") != 0)
+                return false;
+            return ConfigNumber(sqlCommand, "CreditCardConfigValue.MerchantFee") == 0;
+        }
+
+        /// <summary>The host fee kept in the same share of the card total: fee × new total / old total, rounded half up.</summary>
+        private static decimal ScaleHostCardFee(decimal fee, decimal oldTotal, decimal newTotal)
+        {
+            if (oldTotal <= 0 || newTotal <= 0) return 0;
+            return Math.Round(fee * newTotal / oldTotal, 2, MidpointRounding.AwayFromZero);
         }
 
         private static decimal? RefundMerchantFee(SqlCommand sqlCommand, DataRow payment, DataRow sale, decimal newTendered, decimal newSvcFee)
