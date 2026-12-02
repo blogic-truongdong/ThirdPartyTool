@@ -15,6 +15,9 @@ namespace ThirdPartyTool
             // Newest first. Add new releases at the top.
             timeline.SetReleases(new[]
             {
+                new ReleaseNote("4.02", "12/02/2026",
+                    "Close open tickets (Advanced › Close open tickets): close unpaid open tickets; tickets with a payment or card charge stay open.",
+                    "Option to close dine-in tickets too and release their tables."),
                 new ReleaseNote("2.00", "11/07/2025", "Update item type for tickets."),
                 new ReleaseNote("1.03", "10/28/2025", "Close ticket by Ticket# (Receipt › Close Ticket)."),
                 new ReleaseNote("1.00", "", "Adjust tip.", "Sync role for employee.", "Settle batch offline."),
