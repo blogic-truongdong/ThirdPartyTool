@@ -35,6 +35,7 @@
             this.flpContent = new System.Windows.Forms.FlowLayoutPanel();
             this.lblSectionTickets = new System.Windows.Forms.Label();
             this.btnCloseUnPaidTicket = new ThirdPartyTool.AdvancedFunctions.ActionCard();
+            this.btnCloseOpenTickets = new ThirdPartyTool.AdvancedFunctions.ActionCard();
             this.btnClearTableStatus = new ThirdPartyTool.AdvancedFunctions.ActionCard();
             this.btnUpdateDSPTax = new ThirdPartyTool.AdvancedFunctions.ActionCard();
             this.btnCorrectDataStreamOrder = new ThirdPartyTool.AdvancedFunctions.ActionCard();
@@ -101,6 +102,7 @@
             this.flpContent.BackColor = System.Drawing.Color.White;
             this.flpContent.Controls.Add(this.lblSectionTickets);
             this.flpContent.Controls.Add(this.btnCloseUnPaidTicket);
+            this.flpContent.Controls.Add(this.btnCloseOpenTickets);
             this.flpContent.Controls.Add(this.btnClearTableStatus);
             this.flpContent.Controls.Add(this.btnUpdateDSPTax);
             this.flpContent.Controls.Add(this.btnCorrectDataStreamOrder);
@@ -139,6 +141,15 @@
             this.btnCloseUnPaidTicket.TabIndex = 1;
             this.btnCloseUnPaidTicket.Text = "Close unpaid tickets by date range";
             this.btnCloseUnPaidTicket.Visible = false;
+            //
+            // btnCloseOpenTickets
+            //
+            this.btnCloseOpenTickets.Description = "Close unpaid open tickets (data kept). Option: dine-in tickets too, releasing their tables.";
+            this.btnCloseOpenTickets.Margin = new System.Windows.Forms.Padding(0, 0, 0, 10);
+            this.btnCloseOpenTickets.Name = "btnCloseOpenTickets";
+            this.btnCloseOpenTickets.Size = new System.Drawing.Size(640, 72);
+            this.btnCloseOpenTickets.TabIndex = 1;
+            this.btnCloseOpenTickets.Text = "Close open tickets";
             //
             // btnClearTableStatus
             //
@@ -299,6 +310,7 @@
         private System.Windows.Forms.Label lblSection7Shifts;
         private System.Windows.Forms.Label lblSectionDeveloper;
         public ActionCard btnCloseUnPaidTicket;
+        public ActionCard btnCloseOpenTickets;
         public ActionCard btnClearTableStatus;
         public ActionCard btnSyncDataFor7Shifts;
         public ActionCard btnTest;

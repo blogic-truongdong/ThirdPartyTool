@@ -472,6 +472,10 @@
     <Compile Include="AdvancedFunctions\ClearTableStatusForm.Designer.cs">
       <DependentUpon>ClearTableStatusForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="AdvancedFunctions\CloseOpenTicketsForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="AdvancedFunctions\CloseOpenTicketsService.cs" />
     <Compile Include="AdvancedFunctions\CloseUnPaidTicketForm.cs">
       <SubType>Form</SubType>
     </Compile>

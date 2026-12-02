@@ -24,6 +24,8 @@ namespace ThirdPartyTool.AdvancedFunctions
 
             this.btnCloseUnPaidTicket.Click += BtnCloseUnPaidTicket_Click;
 
+            btnCloseOpenTickets.Click += BtnCloseOpenTickets_Click;
+
             btnClearTableStatus.Click += BtnClearTableStatus_Click;
 
             btnSyncDataFor7Shifts.Click += BtnSyncDataFor7Shifts_Click;
@@ -78,6 +80,7 @@ namespace ThirdPartyTool.AdvancedFunctions
             flpContent.Controls.SetChildIndex(notice, 0);
 
             Style(btnCloseUnPaidTicket, TicketsAccent, "");
+            Style(btnCloseOpenTickets, TicketsAccent, "");
             Style(btnClearTableStatus, TicketsAccent, "");
             Style(btnUpdateDSPTax, TicketsAccent, "");
             Style(btnCorrectDataStreamOrder, TicketsAccent, "");
@@ -131,7 +134,7 @@ namespace ThirdPartyTool.AdvancedFunctions
         private void UpdateSections()
         {
             Func<ActionCard[], int> listed = cards => cards.Count(c => c.IsListed);
-            int tickets = listed(new[] { btnCloseUnPaidTicket, btnClearTableStatus, btnUpdateDSPTax, btnCorrectDataStreamOrder });
+            int tickets = listed(new[] { btnCloseUnPaidTicket, btnCloseOpenTickets, btnClearTableStatus, btnUpdateDSPTax, btnCorrectDataStreamOrder });
             int sevenShifts = listed(new[] { btnSyncDataFor7Shifts, btnSyncDataFor7Shifts_ClearTip, btnClearSalesData7Shifts });
             int developer = listed(new[] { btnTest });
             lblSectionTickets.Visible = tickets > 0; lblSectionTickets.Tag = tickets;
@@ -315,6 +318,12 @@ namespace ThirdPartyTool.AdvancedFunctions
         {
             CloseUnPaidTicketForm closeUnPaidTicketForm = new CloseUnPaidTicketForm();
             BLogicMessageBox.ShowPopUpFormWithDIMBackground(closeUnPaidTicketForm, Helper.MainForm);
+        }
+
+        private void BtnCloseOpenTickets_Click(object sender, EventArgs e)
+        {
+            CloseOpenTicketsForm form = new CloseOpenTicketsForm();
+            BLogicMessageBox.ShowPopUpFormWithDIMBackground(form, Helper.MainForm);
         }
 
         private void StartProcess()
