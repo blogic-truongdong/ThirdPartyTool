@@ -270,7 +270,7 @@ namespace ThirdPartyTool.SaleReceipt
             try
             {
                 if (!string.IsNullOrWhiteSpace(MainSaleReceiptNumber))
-                    lblSubtitle.Text = $"Ticket #{MainSaleReceiptNumber}  ·  Modifiers follow their item  ·  Use − / + to refund only part of a quantity.";
+                    lblSubtitle.Text = $"Ticket #{MainSaleReceiptNumber}  ·  Modifiers follow their item  ·  Use − to refund only part of a quantity.";
 
                 DataTable dtSaleReceiptDetails = new DataTable("SaleReceiptDetails");
                 DataTable dtSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");

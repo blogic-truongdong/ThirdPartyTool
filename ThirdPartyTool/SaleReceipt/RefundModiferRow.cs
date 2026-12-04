@@ -30,6 +30,7 @@ namespace ThirdPartyTool.SaleReceipt
         public RefundModiferRow()
         {
             InitializeComponent();
+            lblItemName.UseMnemonic = false; // "&" in a name is shown, not taken as a mnemonic
 
             this.Click += LblItemName_Click;
             lblItemName.Click += LblItemName_Click;

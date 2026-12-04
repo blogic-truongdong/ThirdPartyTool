@@ -33,11 +33,10 @@ namespace ThirdPartyTool.SaleReceipt
         public decimal RefundTaxAmount => RefundMath.Portion(TaxAmount, RefundQuantity, Quantity);
 
         public event EventHandler<DataEventArgs<RequestModel>> SelectedItemChanges;
-        /// <summary>Raised when − / + changes <see cref="RefundQuantity"/>.</summary>
+        /// <summary>Raised when − changes <see cref="RefundQuantity"/>.</summary>
         public event EventHandler RefundQuantityChanged;
 
         private readonly StepButton btnMinus = new StepButton(false);
-        private readonly StepButton btnPlus = new StepButton(true);
 
         public RefundItemRow()
         {
@@ -50,14 +49,14 @@ namespace ThirdPartyTool.SaleReceipt
             txtQuantity.Click += LblItemName_Click;
             chkCheck.Click += LblItemName_Click;
 
-            // − qty + lives inside the Qty cell; clicks on the buttons do not toggle the row.
+            // Item names such as "Ricotta & M Emp" are shown as they are, not as a mnemonic.
+            lblItemName.UseMnemonic = false;
+
+            // "−" lives inside the Qty cell; a click on it does not toggle the row. The refund quantity only goes
+            // down from the full quantity: to start over, untick the item and tick it again.
             btnMinus.Location = new Point(6, (txtQuantity.Height - btnMinus.Height) / 2);
-            btnPlus.Location = new Point(txtQuantity.Width - btnPlus.Width - 6, btnMinus.Top);
-            btnPlus.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnMinus.Click += (s, e) => StepRefundQuantity(-1);
-            btnPlus.Click += (s, e) => StepRefundQuantity(1);
             txtQuantity.Controls.Add(btnMinus);
-            txtQuantity.Controls.Add(btnPlus);
         }
 
         /// <summary>Flips the selection exactly as a click on the row would.</summary>
@@ -98,7 +97,7 @@ namespace ThirdPartyTool.SaleReceipt
                 return;
 
             decimal next = RefundQuantity + delta;
-            if (next < 1 || next > Quantity)
+            if (delta > 0 || next < 1)
                 return;
 
             RefundQuantity = next;
@@ -109,9 +108,8 @@ namespace ThirdPartyTool.SaleReceipt
         private void UpdateQuantityDisplay()
         {
             bool stepper = IsSelectedItem && CanRefundPartially;
-            btnMinus.Visible = btnPlus.Visible = stepper;
+            btnMinus.Visible = stepper;
             btnMinus.Enabled = stepper && RefundQuantity > 1;
-            btnPlus.Enabled = stepper && RefundQuantity < Quantity;
 
             txtQuantity.Text = stepper ? $"{RefundQuantity:0.##} of {Quantity:0.##}" : Quantity.ToString("0.##");
             txtQuantity.ForeColor = stepper ? Color.FromArgb(33, 33, 33) : Color.FromArgb(66, 66, 66);
