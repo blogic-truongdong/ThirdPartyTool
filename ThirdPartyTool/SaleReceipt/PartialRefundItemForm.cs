@@ -29,7 +29,30 @@ namespace ThirdPartyTool.SaleReceipt
 
             chkAll.Click += ChkAll_Click;
             pnlRefundItemContainer.Layout += (s, e) => AlignColumnHeaders();
+
+            lblTotalRefundItem_Fees = new Label
+            {
+                AutoSize = true,
+                Font = lblTotalRefundItem_Tax.Font,
+                ForeColor = lblTotalRefundItem_Tax.ForeColor,
+                Margin = new Padding(16, 0, 0, 0),
+                Visible = false,
+            };
+            flpBreakdown.Controls.Add(lblTotalRefundItem_Fees);
+            previewTimer.Tick += PreviewTimer_Tick;
+            FormClosed += (s, e) => { previewTimer.Stop(); previewTimer.Dispose(); previewer?.Dispose(); };
         }
+
+        /// <summary>SVC fee / service charges that go back with the items (from the preview).</summary>
+        private readonly Label lblTotalRefundItem_Fees;
+        private readonly ToolTip previewTip = new ToolTip();
+        /// <summary>Waits for the clicks to settle before the refund is worked out against the database.</summary>
+        private readonly Timer previewTimer = new Timer { Interval = 300 };
+        private ProcessForm previewer;
+        private int previewRound;
+        /// <summary>The refund worked out for the current selection; null while it is not (yet) known.</summary>
+        private ProcessForm.RefundPreview lastPreview;
+        private DataTable ticketPayments;
 
         /// <summary>Comp lines keep their price on the row but are not paid for: refunding them gives no money back.</summary>
         private readonly System.Collections.Generic.HashSet<string> compDetailIDs = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -107,6 +130,118 @@ namespace ThirdPartyTool.SaleReceipt
             btnProcessRefundPartialItem.Cursor = hasSelection ? Cursors.Hand : Cursors.Default;
             btnProcessRefundPartialItem.Text = hasSelection ? $"Refund {Utility.ConvertDecimalToMoneyString(totalAmount)}" : "Refund";
             btnProcessRefundPartialItem.Invalidate();
+
+            // The items' own amounts show at once; what really goes back (tax rounding, SVC fee, service charges)
+            // is worked out against the database once the clicks settle.
+            lastPreview = null;
+            previewRound++;
+            lblTotalRefundItem_Fees.Visible = false;
+            lblTotalCaption.Text = "Refund total";
+            previewTip.SetToolTip(lblTotalCaption, null);
+            previewTimer.Stop();
+            if (hasSelection)
+                previewTimer.Start();
+        }
+
+        private async void PreviewTimer_Tick(object sender, EventArgs e)
+        {
+            previewTimer.Stop();
+            int round = previewRound;
+            RequestModel request = BuildRequest();
+            if (string.IsNullOrWhiteSpace(request.SaleReceiptPaymentDetailID) || request.objectValues.Count == 0)
+                return;
+            try
+            {
+                if (previewer == null)
+                    previewer = new ProcessForm();
+                ProcessForm worker = previewer;
+                ProcessForm.RefundPreview preview = await System.Threading.Tasks.Task.Run(() =>
+                {
+                    lock (worker)
+                    {
+                        worker.requestModel = request;
+                        return worker.PreviewPartialRefund();
+                    }
+                });
+                if (round != previewRound || IsDisposed)
+                    return; // the selection changed meanwhile
+                ShowPreview(preview);
+            }
+            catch (Exception ex)
+            {
+                BLogicLogger.Exception("PreviewTimer_Tick", ex);
+            }
+        }
+
+        private void ShowPreview(ProcessForm.RefundPreview preview)
+        {
+            if (preview.Problem != null)
+            {
+                // The items' own amounts stay; the reason shows when the mouse is on the caption (and again on Refund).
+                lblTotalCaption.Text = "Refund total (items only) ⓘ";
+                previewTip.SetToolTip(lblTotalCaption, preview.Problem);
+                return;
+            }
+
+            lastPreview = preview;
+            lblTotalCaption.Text = preview.IsCard ? "Card refund total" : "Refund total";
+            lblTotalRefundItem_Amount.Text = $"Subtotal {Utility.ConvertDecimalToMoneyString(preview.Items)}";
+            lblTotalRefundItem_Tax.Text = $"Tax {Utility.ConvertDecimalToMoneyString(preview.Tax)}";
+            lblTotalRefundItem_Fees.Text = $"{(preview.IsCard ? "SVC fee" : "Fees")} {Utility.ConvertDecimalToMoneyString(preview.Fees)}";
+            lblTotalRefundItem_Fees.Visible = preview.Fees != 0;
+            lblTotalRefundItem_TotalAmount.Text = Utility.ConvertDecimalToMoneyString(preview.Total);
+            btnProcessRefundPartialItem.Text = $"Refund {Utility.ConvertDecimalToMoneyString(preview.Total)}";
+            btnProcessRefundPartialItem.Invalidate();
+        }
+
+        /// <summary>The refund request for the rows picked now (modifiers carry their share of a partly refunded item).</summary>
+        private RequestModel BuildRequest()
+        {
+            RequestModel requestModel = new RequestModel();
+            requestModel.SaleReceiptID = MainSaleReceiptID;
+            requestModel.SaleReceiptPaymentDetailID = ticketPayments?.Rows.Count == 1
+                ? Utility.GetStringFromRow("SaleReceiptPaymentDetailID", ticketPayments.Rows[0])
+                : MainSaleReceiptPaymentDetailID;
+
+            foreach (System.Windows.Forms.Control item in pnlRefundItemContainer.Controls)
+            {
+                RefundModiferRow refundModifier = item as RefundModiferRow;
+                if (refundModifier != null && refundModifier.IsSelectedItem)
+                {
+                    requestModel.objectValues.Add(new ObjectValues()
+                    {
+                        SaleReceiptDetailID = refundModifier.SaleReceiptDetailID,
+                        Quantity = refundModifier.Quantity,
+                        ExtendedPrice = refundModifier.ExtendedPrice,
+                        RefundQuantity = refundModifier.RefundQuantity,
+                        RefundExtendedPrice = refundModifier.RefundExtendedPrice,
+                        RefundTaxAmount = refundModifier.RefundTaxAmount,
+                        RefundPart = refundModifier.PortionPart,
+                        RefundWhole = refundModifier.PortionWhole,
+                    });
+                    requestModel.TotalAmount += refundModifier.RefundExtendedPrice + refundModifier.RefundTaxAmount;
+                    requestModel.TaxAmount += refundModifier.RefundTaxAmount;
+                }
+
+                RefundItemRow refundItem = item as RefundItemRow;
+                if (refundItem != null && refundItem.IsSelectedItem)
+                {
+                    requestModel.objectValues.Add(new ObjectValues()
+                    {
+                        SaleReceiptDetailID = refundItem.SaleReceiptDetailID,
+                        Quantity = refundItem.Quantity,
+                        ExtendedPrice = refundItem.ExtendedPrice,
+                        RefundQuantity = refundItem.RefundQuantity,
+                        RefundExtendedPrice = refundItem.RefundExtendedPrice,
+                        RefundTaxAmount = refundItem.RefundTaxAmount,
+                        RefundPart = refundItem.RefundQuantity,
+                        RefundWhole = refundItem.Quantity,
+                    });
+                    requestModel.TotalAmount += refundItem.RefundExtendedPrice + refundItem.RefundTaxAmount;
+                    requestModel.TaxAmount += refundItem.RefundTaxAmount;
+                }
+            }
+            return requestModel;
         }
 
         private bool HasSelection()
@@ -166,6 +301,7 @@ namespace ThirdPartyTool.SaleReceipt
                     reader.Close();
                 }
 
+                ticketPayments = dtSaleReceiptPaymentDetails;
                 pnlRefundItemContainer.Controls.Clear();
                 compDetailIDs.Clear();
 
@@ -282,52 +418,8 @@ namespace ThirdPartyTool.SaleReceipt
                 if (!HasSelection())
                     return;
 
-                RequestModel requestModel = new RequestModel();
-                requestModel.SaleReceiptID = MainSaleReceiptID;
+                RequestModel requestModel = BuildRequest();
                 requestModel.SaleReceiptPaymentDetailID = MainSaleReceiptPaymentDetailID;
-
-                foreach (System.Windows.Forms.Control item in pnlRefundItemContainer.Controls)
-                {
-                    RefundModiferRow refundModifier = item as RefundModiferRow;
-
-                    if (refundModifier != null && refundModifier.IsSelectedItem)
-                    {
-                        requestModel.objectValues.Add(new ObjectValues()
-                        {
-                            SaleReceiptDetailID = refundModifier.SaleReceiptDetailID,
-                            Quantity = refundModifier.Quantity,
-                            ExtendedPrice = refundModifier.ExtendedPrice,
-                            RefundQuantity = refundModifier.RefundQuantity,
-                            RefundExtendedPrice = refundModifier.RefundExtendedPrice,
-                            RefundTaxAmount = refundModifier.RefundTaxAmount,
-                            RefundPart = refundModifier.PortionPart,
-                            RefundWhole = refundModifier.PortionWhole,
-                        });
-
-                        requestModel.TotalAmount += refundModifier.RefundExtendedPrice + refundModifier.RefundTaxAmount;
-                        requestModel.TaxAmount += refundModifier.RefundTaxAmount;
-                    }
-
-                    RefundItemRow refundItem = item as RefundItemRow;
-
-                    if (refundItem != null && refundItem.IsSelectedItem)
-                    {
-                        requestModel.objectValues.Add(new ObjectValues()
-                        {
-                            SaleReceiptDetailID = refundItem.SaleReceiptDetailID,
-                            Quantity = refundItem.Quantity,
-                            ExtendedPrice = refundItem.ExtendedPrice,
-                            RefundQuantity = refundItem.RefundQuantity,
-                            RefundExtendedPrice = refundItem.RefundExtendedPrice,
-                            RefundTaxAmount = refundItem.RefundTaxAmount,
-                            RefundPart = refundItem.RefundQuantity,
-                            RefundWhole = refundItem.Quantity,
-                        });
-
-                        requestModel.TotalAmount += refundItem.RefundExtendedPrice + refundItem.RefundTaxAmount;
-                        requestModel.TaxAmount += refundItem.RefundTaxAmount;
-                    }
-                }
 
                 DataTable dtSaleReceiptPaymentDetails = new DataTable("SaleReceiptPaymentDetails");
                 string sql = "";
@@ -378,7 +470,15 @@ namespace ThirdPartyTool.SaleReceipt
                         if (dtSaleReceiptPaymentDetails.Columns.Contains(column) && Utility.GetDecimalFromRow(column, payment) != 0)
                             hasFees = true;
                 string feeNote = hasFees ? Environment.NewLine + "The SVC fee / cash discount / service charges on the ticket are worked out again the way the POS does." : "";
-                ConfirmDialogForm confirmFirmDialog = new ConfirmDialogForm(Const.ConfirmTitle, $"Are you sure you want to refund {Utility.ConvertDecimalToMoneyString(itemsMoney)} of items on ticket #{MainSaleReceiptNumber}?{feeNote}");
+                if (IsCardBatchSettled(dtSaleReceiptPaymentDetails, requestModel.SaleReceiptPaymentDetailID))
+                    feeNote += Environment.NewLine + "The card batch of this payment is already settled: the card transaction and the batch totals in Merchant " +
+                        "go down too. Make sure the money was given back on the host / PAX.";
+                // With one payment the preview is for this very payment: ask with what really goes back.
+                string question = lastPreview != null && dtSaleReceiptPaymentDetails.Rows.Count == 1
+                    ? $"Are you sure you want to refund {Utility.ConvertDecimalToMoneyString(lastPreview.Total)} on ticket #{MainSaleReceiptNumber}" +
+                        (lastPreview.IsCard && lastPreview.Fees != 0 ? $" ({Utility.ConvertDecimalToMoneyString(lastPreview.Items + lastPreview.Tax)} of items + {Utility.ConvertDecimalToMoneyString(lastPreview.Fees)} SVC fee back to the card)?" : "?")
+                    : $"Are you sure you want to refund {Utility.ConvertDecimalToMoneyString(itemsMoney)} of items on ticket #{MainSaleReceiptNumber}?";
+                ConfirmDialogForm confirmFirmDialog = new ConfirmDialogForm(Const.ConfirmTitle, question + feeNote);
                 var result = confirmFirmDialog.ShowDialog();
                 if (result == DialogResult.No)
                     return;
@@ -403,6 +503,37 @@ namespace ThirdPartyTool.SaleReceipt
             catch (Exception ex)
             {
                 BLogicLogger.Exception("BtnProcessRefundPartialItem_Click", ex);
+            }
+        }
+
+        /// <summary>True when the chosen payment is a card whose transaction is in a closed (settled) batch in Merchant.</summary>
+        private static bool IsCardBatchSettled(DataTable payments, string paymentDetailID)
+        {
+            try
+            {
+                DataRow payment = null;
+                foreach (DataRow row in payments.Rows)
+                    if (Utility.GetStringFromRow("SaleReceiptPaymentDetailID", row) == paymentDetailID)
+                        payment = row;
+                if (payment == null || Utility.GetIntFromRow("PaymentMethodID", payment) != 2)
+                    return false;
+                string cardID = Utility.GetStringFromRow("CreditCardTransactionID", payment);
+                if (string.IsNullOrWhiteSpace(cardID))
+                    return false;
+
+                using (var conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+                using (SqlCommand cmd = conn.CreateCommand())
+                {
+                    conn.Open();
+                    cmd.CommandText = $"select BatchStatus from [{Helper.Merchant_Name.Replace("]", "]]")}].dbo.TransactionDetail where ID = @id";
+                    cmd.Parameters.AddWithValue("@id", cardID);
+                    return string.Equals(Convert.ToString(cmd.ExecuteScalar()), "Closed", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch (Exception ex)
+            {
+                BLogicLogger.Exception("IsCardBatchSettled", ex);
+                return false;
             }
         }
 

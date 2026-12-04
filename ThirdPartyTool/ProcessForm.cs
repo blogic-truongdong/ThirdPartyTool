@@ -3138,10 +3138,11 @@ namespace ThirdPartyTool
         ///  - SaleReceiptOriginalInfo is stamped before the first refund, exactly like the POS refund screen;
         ///  - lines: Status 2 / ReturnCode -113 (partial quantities are split, like the POS);
         ///  - header, the chosen payment and the card Sale move down by the refunded amount; MerchantFee is
-        ///    re-prorated and the batch recalculated when the Sale is in an open batch;
+        ///    re-prorated and the Sale's batch recalculated, a settled batch too (it stays Closed; the money is
+        ///    given back on the host / PAX by IT support, separately);
         ///  - before COMMIT the result is checked against the numbers read at the start; any gap rolls back.
-        /// Stops (nothing written) when the ticket is not FINISHED, a line was already refunded, the payment
-        /// carries a card surcharge (SVC fee), the payment would go negative, or the card batch is settled.
+        /// Stops (nothing written) when the ticket is not FINISHED, a line was already refunded, a fee setup is
+        /// not one the tool works out again, or the payment would go negative.
         /// </summary>
         public void PartialRefundItems()
         {
@@ -3170,6 +3171,99 @@ namespace ThirdPartyTool
             {
                 AuditLog.EndCapture();
             }
+        }
+
+        /// <summary>What a refund of the items in requestModel gives back, for the refund screen.</summary>
+        public sealed class RefundPreview
+        {
+            /// <summary>Items before tax, their tax (with the cent the POS rounding moves), and the fees / charges that go with them.</summary>
+            public decimal Items, Tax, Fees;
+            /// <summary>What goes back to the customer: for a card, what the card transaction goes down by.</summary>
+            public decimal Total;
+            public bool IsCard;
+            /// <summary>Why the refund would stop; null when it would go through these checks.</summary>
+            public string Problem;
+        }
+
+        /// <summary>
+        /// Works the refund in requestModel out the same way PartialRefundItems does (tax rounding, SVC fee, service
+        /// charges) without writing anything: one read-only pass in a transaction that is rolled back.
+        /// </summary>
+        public RefundPreview PreviewPartialRefund()
+        {
+            RefundPreview preview = new RefundPreview();
+            try
+            {
+                if (CurrentTableInDatabaseBLogicPOS7 == null)
+                    GetListTableInDatabaseBLogicPOS7();
+                string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
+                bool hasTaxDetails = CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'SaleReceiptDetailTaxDetails'", "").Length > 0;
+                using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
+                {
+                    conn.Open();
+                    SqlSafety.PrepareTransactionalSession(conn);
+                    using (SqlTransaction transaction = conn.BeginTransaction())
+                    using (SqlCommand sqlCommand = conn.CreateCommand())
+                    {
+                        sqlCommand.Transaction = transaction;
+                        try
+                        {
+                            RefundCheck before = ReadRefundState(sqlCommand, merchantDb, hasTaxDetails);
+                            if (before.Receipt == null || before.Payment == null)
+                            {
+                                preview.Problem = "Ticket or payment not found.";
+                                return preview;
+                            }
+                            // Same stops as PartialRefundItemsOnce, in the same order.
+                            string status = Utility.GetStringFromRow("TransactionStatusID", before.Receipt);
+                            if (status != "FIN")
+                                throw new RefundStop($"The ticket is {status}; only FINISHED tickets can be refunded.");
+                            if (RowValue(before.Payment, "CoinDiscountAmount") != 0 || RowValue(before.Receipt, "CoinDiscountAmount") != 0)
+                                throw new RefundStop("This payment has a coin discount (cash rounding). Refunding it needs a manual fix - contact TruongDS.");
+                            decimal taxFix = PlanTaxRerounding(sqlCommand, before, hasTaxDetails).Sum(f => f.Delta);
+                            decimal[] charged = ChargedRefund(before);
+                            charged[0] -= taxFix;
+                            charged[1] -= taxFix;
+                            RefundFeePlan fees = PlanRefundFees(sqlCommand, before, charged[0], charged[1]);
+                            decimal ticketDrop = fees != null ? fees.TicketDrop : charged[0];
+                            decimal feeDrop = fees != null ? fees.SvcOld - fees.SvcNew : 0;
+                            decimal paymentPaid = Utility.GetDecimalFromRow("AmountTendered", before.Payment) - RowValue(before.Payment, "AmountReturn");
+                            if (paymentPaid - ticketDrop < 0)
+                                throw new RefundStop($"The refund ({Utility.ConvertDecimalToMoneyString(ticketDrop)}) is more than the payment ({Utility.ConvertDecimalToMoneyString(paymentPaid)}).");
+                            if (before.IsCard)
+                            {
+                                if (before.Sale == null)
+                                    throw new RefundStop("The card transaction of this payment is not in the Merchant database.");
+                                if (!string.Equals(Utility.GetStringFromRow("TranStatus", before.Sale), "ACTIVE", StringComparison.OrdinalIgnoreCase)
+                                    || !string.IsNullOrWhiteSpace(Utility.GetStringFromRow("Returned", before.Sale)))
+                                    throw new RefundStop("The card transaction is voided or already returned in the Merchant database.");
+                                if (Utility.GetDecimalFromRow("Amount", before.Sale) - ticketDrop < 0)
+                                    throw new RefundStop("The refund is more than the card transaction amount.");
+                            }
+                            preview.IsCard = before.IsCard;
+                            preview.Items = charged[0] - charged[1];
+                            preview.Tax = charged[1];
+                            preview.Total = ticketDrop + (before.IsCard ? feeDrop : 0);
+                            preview.Fees = preview.Total - charged[0];
+                        }
+                        finally
+                        {
+                            try { transaction.Rollback(); }
+                            catch (Exception) { /* already rolled back by a failed read */ }
+                        }
+                    }
+                }
+            }
+            catch (RefundStop stop)
+            {
+                preview.Problem = stop.Message;
+            }
+            catch (Exception ex)
+            {
+                preview.Problem = ex.Message;
+                BLogicLogger.Exception("PreviewPartialRefund", ex);
+            }
+            return preview;
         }
 
         private void PartialRefundItemsOnce()
@@ -3217,7 +3311,12 @@ namespace ThirdPartyTool
                         // refund; null when the ticket has none. Stops (nothing written) for any setup the formulas were not
                         // checked against, or when they do not give back what is saved on the ticket now.
                         // Comp lines are not in the ticket total: only the charged lines give money back.
+                        // The kept lines' tax is rounded again like the POS (SaleReceipt.CalculateTax); a cent it moves is part of the refund.
+                        List<TaxFix> taxFixes = PlanTaxRerounding(sqlCommand, before, hasTaxDetails);
+                        decimal taxFix = taxFixes.Sum(f => f.Delta);
                         decimal[] charged = ChargedRefund(before);
+                        charged[0] -= taxFix;
+                        charged[1] -= taxFix;
                         RefundFeePlan fees = PlanRefundFees(sqlCommand, before, charged[0], charged[1]);
                         // How much the ticket total and tax go down: the charged items, plus the service charges on them.
                         decimal ticketDrop = fees != null ? fees.TicketDrop : charged[0];
@@ -3229,6 +3328,10 @@ namespace ThirdPartyTool
                                 $"({Utility.ConvertDecimalToMoneyString(paymentPaid)}).");
 
                         DataRow sale = before.Sale;
+                        // Card batch already settled: refunded the same way as an open one (payment, Sale and batch go down, no
+                        // negative payment row), the batch staying Closed. The money itself is given back on the host / PAX by
+                        // IT support, separately; this only records it.
+                        bool settled = false;
                         if (before.IsCard)
                         {
                             if (sale == null)
@@ -3236,8 +3339,7 @@ namespace ThirdPartyTool
                             if (!string.Equals(Utility.GetStringFromRow("TranStatus", sale), "ACTIVE", StringComparison.OrdinalIgnoreCase)
                                 || !string.IsNullOrWhiteSpace(Utility.GetStringFromRow("Returned", sale)))
                                 throw new RefundStop("The card transaction is voided or already returned in the Merchant database.");
-                            if (string.Equals(Utility.GetStringFromRow("BatchStatus", sale), "Closed", StringComparison.OrdinalIgnoreCase))
-                                throw new RefundStop("The card batch of this payment is already settled. Refunding it needs a manual fix - contact TruongDS.");
+                            settled = string.Equals(Utility.GetStringFromRow("BatchStatus", sale), "Closed", StringComparison.OrdinalIgnoreCase);
                             if (Utility.GetDecimalFromRow("Amount", sale) - ticketDrop < 0)
                                 throw new RefundStop("The refund is more than the card transaction amount.");
                         }
@@ -3281,6 +3383,9 @@ namespace ThirdPartyTool
                                     new SqlParameter("@id", item.SaleReceiptDetailID));
                         }
 
+                        if (taxFixes.Count > 0)
+                            ApplyTaxRerounding(sqlCommand, receipt["SaleReceiptID"], before.Lines, taxFixes);
+
                         // ---- 3. header ------------------------------------------------------------------------
                         decimal newTotal = Utility.GetDecimalFromRow("TotalAmount", receipt) - ticketDrop;
                         string headerSet = "TotalAmount = @total, PaidAmount = @paid, TaxAmount = @tax";
@@ -3319,7 +3424,7 @@ namespace ThirdPartyTool
                         // The POS formula would give 0: scale the host's fee with the card total instead, payment left alone.
                         bool hostCardFee = before.IsCard && IsHostCardFee(sqlCommand, payment, sale);
                         decimal? newFee = before.IsCard && !hostCardFee
-                            ? RefundMerchantFee(sqlCommand, payment, sale, newTendered, fees != null ? fees.SvcNew : RowValue(payment, "SVCFeeAmount"))
+                            ? RefundMerchantFee(sqlCommand, payment, sale, newTendered, fees != null ? fees.PaySvcNew : RowValue(payment, "SVCFeeAmount"))
                             : null;
                         decimal? newHostFee = null;
                         bool paymentHasFee = payment.Table.Columns.Contains("MerchantFee");
@@ -3344,7 +3449,20 @@ namespace ThirdPartyTool
                             }
                         ExecuteLogged(sqlCommand, $"update SaleReceiptPaymentDetails set {paymentSet} where SaleReceiptPaymentDetailID = @id", paymentParams.ToArray());
 
-                        // ---- 5. card Sale (Sale and PreAuth alike) + its batch ----------------------------------
+                        // The ticket's service charges, on the other payment that holds them (UpdateServiceCharge): only those
+                        // columns change there, its amount and card fee stay.
+                        if (fees?.HolderCharges != null && fees.HolderCharges.Count > 0)
+                        {
+                            List<SqlParameter> hp = new List<SqlParameter> { new SqlParameter("@id", fees.ChargeHolder["SaleReceiptPaymentDetailID"]) };
+                            string hset = string.Join(", ", fees.HolderCharges.Select(v =>
+                            {
+                                hp.Add(new SqlParameter("@c_" + v.Key, v.Value));
+                                return $"[{v.Key}] = @c_{v.Key}";
+                            }));
+                            ExecuteLogged(sqlCommand, $"update SaleReceiptPaymentDetails set {hset} where SaleReceiptPaymentDetailID = @id", hp.ToArray());
+                        }
+
+                        // ---- 5. card Sale (Sale and PreAuth alike) + its batch (a settled batch stays Closed) ------
                         if (before.IsCard)
                         {
                             decimal oldAmount = Utility.GetDecimalFromRow("Amount", sale);
@@ -3394,23 +3512,60 @@ namespace ThirdPartyTool
                                 if (sale.Table.Columns.Contains("SVCFee"))
                                 {
                                     set += ", SVCFee = @svcFee";
-                                    p.Add(new SqlParameter("@svcFee", fees.SvcNew));
+                                    p.Add(new SqlParameter("@svcFee", fees.PaySvcNew));
                                 }
                                 if (sale.Table.Columns.Contains("SVCFeeTaxAmount"))
                                 {
                                     set += ", SVCFeeTaxAmount = @svcFeeTax";
-                                    p.Add(new SqlParameter("@svcFeeTax", fees.SvcTaxNew));
+                                    p.Add(new SqlParameter("@svcFeeTax", fees.PaySvcTaxNew));
                                 }
-                                string info = sale.Table.Columns.Contains("CreditCardInfo") ? Utility.GetStringFromRow("CreditCardInfo", sale) : null;
-                                string newInfo = WithCardInfoFees(info, fees.SvcNew, fees.SvcTaxNew);
-                                if (newInfo != null)
-                                {
-                                    set += ", CreditCardInfo = @cardInfo";
-                                    p.Add(new SqlParameter("@cardInfo", newInfo));
-                                }
+                            }
+                            // The card info JSON keeps the SVC fee amounts and, as an amount, the card fee (MerchantFee = the row's MerchantFee).
+                            string info = sale.Table.Columns.Contains("CreditCardInfo") ? Utility.GetStringFromRow("CreditCardInfo", sale) : null;
+                            string newInfo = WithCardInfoFees(info, fees, RowValue(sale, "MerchantFee"), newHostFee ?? newFee);
+                            if (newInfo != null)
+                            {
+                                set += ", CreditCardInfo = @cardInfo";
+                                p.Add(new SqlParameter("@cardInfo", newInfo));
                             }
 
                             ExecuteLogged(sqlCommand, $"update {merchantDb}.dbo.TransactionDetail set {set} where ID = @id", p.ToArray());
+
+                            // Paid with several cards, each card row repeats the ticket's totals and service charges: they
+                            // follow on the others too, where they still repeat the chosen card's. Their amounts, card fee
+                            // and batch are theirs and stay.
+                            if (fees != null && fees.Multi)
+                            {
+                                Dictionary<string, decimal> ticketWide = new Dictionary<string, decimal>();
+                                Action<string, decimal> wide = (column, value) =>
+                                {
+                                    if (sale.Table.Columns.Contains(column) && sale[column] != DBNull.Value) ticketWide[column] = value;
+                                };
+                                wide("SubTotal", Utility.GetDecimalFromRow("SubTotal", sale) - (charged[0] - charged[1]));
+                                wide("TaxAmount", Utility.GetDecimalFromRow("TaxAmount", sale) - taxDrop);
+                                wide("TotalAmount", Utility.GetDecimalFromRow("TotalAmount", sale) - ticketDrop);
+                                if (fees.HasCharges)
+                                {
+                                    wide("ServiceCharge", fees.Charges.Total);
+                                    wide("PartyServiceFeeAmount", fees.Charges.Party);
+                                    wide("AreaFeeAmount", fees.Charges.Area);
+                                    wide("ServiceFee", fees.Charges.Service);
+                                    wide("AutoGratuityAmount", fees.Charges.Auto);
+                                }
+                                if (ticketWide.Count > 0)
+                                {
+                                    string match = string.Join(" and ", ticketWide.Keys.Select(c => $"ISNULL(t.[{c}], 0) = @o_{c}"));
+                                    List<SqlParameter> op = new List<SqlParameter> { new SqlParameter("@rid", receipt["SaleReceiptID"]), new SqlParameter("@sid", sale["ID"]) };
+                                    foreach (var column in ticketWide)
+                                    {
+                                        op.Add(new SqlParameter("@n_" + column.Key, column.Value));
+                                        op.Add(new SqlParameter("@o_" + column.Key, RowValue(sale, column.Key)));
+                                    }
+                                    ExecuteLogged(sqlCommand, $"update t set {string.Join(", ", ticketWide.Keys.Select(c => $"[{c}] = @n_{c}"))} " +
+                                        $"from {merchantDb}.dbo.TransactionDetail t join SaleReceiptPaymentDetails p on p.CreditCardTransactionID = t.ID " +
+                                        $"where p.SaleReceiptID = @rid and t.ID <> @sid and {match}", op.ToArray());
+                                }
+                            }
 
                             string batchUnique = Utility.GetStringFromRow("BatchUnique", sale);
                             if (!string.IsNullOrWhiteSpace(batchUnique))
@@ -3419,6 +3574,12 @@ namespace ThirdPartyTool
 
                         // ---- 5b. card fee shared out again over the items left (POS AddOrUpdateItemMerchantFeeDetails) ----
                         List<string> breakdownGaps = RebuildMerchantFeeBreakdown(sqlCommand, receipt["SaleReceiptID"], hasTaxDetails);
+
+                        // ---- 5c. as the POS refund ends: the cash discount shared over the lines again (CalculateCashDiscountPerItem),
+                        // then the Final* report columns summed again per item group (UpdateFinalSaleReceipt) ----------------
+                        if (fees != null && fees.CdPerItem)
+                            ApplyCashDiscountPerItem(sqlCommand, receipt["SaleReceiptID"], fees.CdNew, newTotal);
+                        RunPosFinalTotals(sqlCommand, receipt["SaleReceiptID"]);
 
                         // ---- 6. check the result against what was read at the start ------------------------------
                         RefundCheck after = ReadRefundState(sqlCommand, merchantDb, hasTaxDetails);
@@ -3436,8 +3597,8 @@ namespace ThirdPartyTool
                             expect("Ticket total = kept lines + service charges", Utility.GetDecimalFromRow("TotalAmount", after.Receipt), after.ChargedLinesTotal + fees.Charges.Total + fees.Charges.Tax);
                             expect("Ticket tax = kept lines tax + service charge tax", Utility.GetDecimalFromRow("TaxAmount", after.Receipt), after.ChargedLinesTax + fees.Charges.Tax);
                         }
-                        expect("Kept lines (price + tax)", after.ActiveLinesTotal, before.ActiveLinesTotal - refundTotal);
-                        expect("Kept lines tax", after.ActiveLinesTax, before.ActiveLinesTax - refundTax);
+                        expect("Kept lines (price + tax)", after.ActiveLinesTotal, before.ActiveLinesTotal - refundTotal + taxFix);
+                        expect("Kept lines tax", after.ActiveLinesTax, before.ActiveLinesTax - refundTax + taxFix);
                         if (hasTaxDetails && before.ActiveTaxRowsTotal == before.ActiveLinesTax)
                             expect("Kept tax rows = kept lines tax", after.ActiveTaxRowsTotal, after.ActiveLinesTax);
                         decimal paidAfter = Utility.GetDecimalFromRow("AmountTendered", after.Payment) - RowValue(after.Payment, "AmountReturn");
@@ -3450,6 +3611,17 @@ namespace ThirdPartyTool
                                 expect("Ticket " + column.Key, RowValue(after.Receipt, column.Key), column.Value);
                             foreach (var column in fees.PaymentValues())
                                 expect("Payment " + column.Key, RowValue(after.Payment, column.Key), column.Value);
+                            if (fees.CdPerItem && after.Lines.Columns.Contains("CashDiscountPerItem"))
+                                expect("Lines cash discount = cash discount paid", after.Lines.Rows.Cast<DataRow>().Where(r => Utility.GetIntFromRow("Status", r) != 2)
+                                    .Sum(r => RowValue(r, "CashDiscountPerItem")), RowValue(after.Receipt, "CashDiscountPaidAmount"));
+                            if (fees.HolderCharges != null)
+                            {
+                                DataRow holderAfter = LoadRows(sqlCommand, "select * from SaleReceiptPaymentDetails where SaleReceiptPaymentDetailID = @id", fees.ChargeHolder["SaleReceiptPaymentDetailID"]).Rows[0];
+                                foreach (var column in fees.HolderCharges)
+                                    expect($"Payment {fees.ChargeHolder["SaleReceiptPaymentDetailID"]} {column.Key}", RowValue(holderAfter, column.Key), column.Value);
+                                foreach (string column in new[] { "AmountTendered", "AmountReturn", "MerchantFee", "SVCFeeAmount", "CashDiscountAmount" })
+                                    expect($"Payment {fees.ChargeHolder["SaleReceiptPaymentDetailID"]} {column} (unchanged)", RowValue(holderAfter, column), RowValue(fees.ChargeHolder, column));
+                            }
                             // The saved ticket must come out of the POS formula again, as it did before the refund.
                             decimal[] again = fees.Rules.For(Utility.GetDecimalFromRow("TotalAmount", after.Receipt), Utility.GetDecimalFromRow("TaxAmount", after.Receipt));
                             expect("Ticket SVC fee = POS formula", RowValue(after.Receipt, "SVCFeeAmount"), again[0]);
@@ -3460,6 +3632,8 @@ namespace ThirdPartyTool
                         }
                         if (before.IsCard)
                         {
+                            if (settled && !string.Equals(Utility.GetStringFromRow("BatchStatus", after.Sale), "Closed", StringComparison.OrdinalIgnoreCase))
+                                gaps.Add("The settled card batch is no longer Closed");
                             expect("Card amount", Utility.GetDecimalFromRow("Amount", after.Sale), Utility.GetDecimalFromRow("Amount", sale) - ticketDrop - feeDrop);
                             expect("Card total", Utility.GetDecimalFromRow("Total", after.Sale), Utility.GetDecimalFromRow("Total", sale) - ticketDrop - feeDrop);
                             if (fees != null && after.Sale.Table.Columns.Contains("SVCFee"))
@@ -3519,6 +3693,8 @@ namespace ThirdPartyTool
                         };
                         string summary = $"Refunded {string.Join(", ", refunded)}: {Utility.ConvertDecimalToMoneyString(refundTotal)} (tax {Utility.ConvertDecimalToMoneyString(refundTax)}) " +
                             $"from payment {payment["SaleReceiptPaymentDetailID"]}" + (before.IsCard ? $", card transaction {Utility.GetStringFromRow("Number", sale)}" : "") +
+                            (settled ? $" (card batch {Utility.GetStringFromRow("BatchUnique", sale)} already settled: recalculated, still Closed)" : "") +
+                            (taxFix != 0 ? $"; tax of the kept lines rounded again like the POS: {taxFix:+0.00;-0.00}" : "") +
                             (fees != null ? $"; ticket {Utility.ConvertDecimalToMoneyString(fees.TotalOld)} -> {Utility.ConvertDecimalToMoneyString(fees.TotalNew)}" : "") +
                             (fees != null && fees.HasCardFees ? $"; SVC fee {Utility.ConvertDecimalToMoneyString(fees.SvcOld)} -> {Utility.ConvertDecimalToMoneyString(fees.SvcNew)}, " +
                                 $"cash discount {Utility.ConvertDecimalToMoneyString(fees.CdOld)} -> {Utility.ConvertDecimalToMoneyString(fees.CdNew)}" : "") +
@@ -3877,6 +4053,254 @@ namespace ThirdPartyTool
             return fees;
         }
 
+        /// <summary>One tax row of a line kept on the ticket whose tax changes when the ticket's tax is rounded again.</summary>
+        private sealed class TaxFix
+        {
+            public object TaxRowID;
+            public object DetailID;
+            public string GroupID;
+            public decimal Delta;
+        }
+
+        /// <summary>One tax row in the rounding, before and after the refund.</summary>
+        private sealed class TaxEntry
+        {
+            public DataRow Row;
+            public DataRow Line;
+            public decimal SalesBefore, TaxBefore, SalesAfter, TaxAfter;
+            public bool Kept;
+        }
+
+        private static readonly string[] LineDiscountColumns = { "DiscountAmount", "TotalSaleDiscountAmount", "ItemDiscountValue", "StoreDiscountValue",
+            "ItemDiscountByPriceLevelAmount", "MMLeastExpensiveDiscountValue" };
+
+        /// <summary>
+        /// The POS works the tax out again for the lines left after a refund (SaleReceipt.CalculateTax): per tax code each line
+        /// gets RoundUp(line sales × rate) and the gap to RoundUp(all the sales × rate) goes onto the last line by Range that
+        /// has tax. Keeping the old line taxes instead leaves the rounding cent the ticket carried on its lines (e.g. 8.02 of
+        /// lines + 0.01 on the last one = 8.03) where it no longer belongs, and the ticket stays a cent off the POS.
+        /// Returns the changes to the kept tax rows. Empty when nothing changes, and also (old behaviour kept) when the ticket
+        /// is not one this is checked for (no tax rows, discounts, VAT, part of a line with several taxes) or when its saved
+        /// taxes did not come out of this formula before the refund.
+        /// </summary>
+        private List<TaxFix> PlanTaxRerounding(SqlCommand cmd, RefundCheck before, bool hasTaxDetails)
+        {
+            List<TaxFix> none = new List<TaxFix>();
+            DataRow receipt = before.Receipt;
+            if (!hasTaxDetails || RowValue(receipt, "TaxAmount") == 0 || RowValue(receipt, "TotalDiscountAmount") != 0)
+                return none;
+
+            List<DataRow> active = before.Lines.Rows.Cast<DataRow>().Where(r => Utility.GetIntFromRow("Status", r) != 2).ToList();
+            if (active.Any(r => (r.Table.Columns.Contains("TaxType") && Utility.GetIntFromRow("TaxType", r) == 1 && Utility.GetDecimalFromRow("TaxAmount", r) != 0)
+                || LineDiscountColumns.Any(c => RowValue(r, c) != 0)))
+                return none;
+
+            Dictionary<string, ObjectValues> refunded = new Dictionary<string, ObjectValues>(StringComparer.OrdinalIgnoreCase);
+            foreach (ObjectValues value in requestModel.objectValues)
+                refunded[value.SaleReceiptDetailID?.ToString() ?? ""] = value;
+
+            DataTable taxRows = LoadRows(cmd, "select SaleReceiptDetailTaxDetailID, SaleReceiptDetailID, TaxCodeID, TaxRate, TaxAmount, Status " +
+                "from SaleReceiptDetailTaxDetails where SaleReceiptID = @id", receipt["SaleReceiptID"]);
+            Dictionary<string, List<DataRow>> rowsOf = taxRows.Rows.Cast<DataRow>().Where(r => Utility.GetIntFromRow("Status", r) != 2)
+                .GroupBy(r => r["SaleReceiptDetailID"].ToString(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+            // Tax rows by (code, rate), in the order the POS lists them: lines by Range (an item, then its modifiers).
+            Dictionary<string, List<TaxEntry>> byCode = new Dictionary<string, List<TaxEntry>>(StringComparer.OrdinalIgnoreCase);
+            foreach (DataRow line in active.Where(r => !IsComp(r)).OrderBy(r => Utility.GetDecimalFromRow("Range", r)))
+            {
+                string id = line["SaleReceiptDetailID"].ToString();
+                if (!rowsOf.TryGetValue(id, out List<DataRow> rows))
+                    continue;
+                decimal sales = Utility.GetDecimalFromRow("ExtendedPrice", line);
+                if (rows.Sum(r => Utility.GetDecimalFromRow("TaxAmount", r)) != Utility.GetDecimalFromRow("TaxAmount", line))
+                    return none;
+                refunded.TryGetValue(id, out ObjectValues item);
+                if (item != null && item.IsPartialRefund && rows.Count > 1)
+                    return none;
+
+                foreach (DataRow row in rows)
+                {
+                    decimal rate = Utility.GetDecimalFromRow("TaxRate", row);
+                    if (rate <= 0)
+                        continue;
+                    decimal tax = Utility.GetDecimalFromRow("TaxAmount", row);
+                    TaxEntry entry = new TaxEntry { Row = row, Line = line, SalesBefore = sales, TaxBefore = tax, Kept = item == null || item.IsPartialRefund };
+                    entry.SalesAfter = item == null ? sales : item.IsPartialRefund ? sales - item.RefundExtendedPrice : 0;
+                    entry.TaxAfter = item == null ? tax : item.IsPartialRefund ? tax - item.RefundTaxAmount : 0;
+                    string key = Utility.GetStringFromRow("TaxCodeID", row).Trim() + "|" + rate.ToString("0.########", System.Globalization.CultureInfo.InvariantCulture);
+                    if (!byCode.TryGetValue(key, out List<TaxEntry> list))
+                        byCode[key] = list = new List<TaxEntry>();
+                    list.Add(entry);
+                }
+            }
+
+            List<TaxFix> fixes = new List<TaxFix>();
+            foreach (var code in byCode)
+            {
+                decimal rate = Utility.GetDecimalFromRow("TaxRate", code.Value[0].Row);
+                // The saved taxes must be what the formula gives for the ticket as it is now, to the cent.
+                decimal[] now = PosLineTaxes(code.Value.Select(e => e.SalesBefore).ToList(), rate);
+                for (int i = 0; i < code.Value.Count; i++)
+                    if (now[i] != code.Value[i].TaxBefore)
+                        return none;
+
+                List<TaxEntry> kept = code.Value.Where(e => e.Kept).ToList();
+                decimal[] after = PosLineTaxes(kept.Select(e => e.SalesAfter).ToList(), rate);
+                for (int i = 0; i < kept.Count; i++)
+                {
+                    decimal delta = after[i] - kept[i].TaxAfter;
+                    if (delta != 0)
+                        fixes.Add(new TaxFix { TaxRowID = kept[i].Row["SaleReceiptDetailTaxDetailID"], DetailID = kept[i].Line["SaleReceiptDetailID"],
+                            GroupID = Utility.GetStringFromRow("GroupID", kept[i].Line), Delta = delta });
+                }
+            }
+            // Only rounding cents move here; anything bigger means a setup this was not checked against.
+            return Math.Abs(fixes.Sum(f => f.Delta)) <= 0.01m * Math.Max(1, fixes.Count) ? fixes : none;
+        }
+
+        /// <summary>SaleReceipt.CalculateTax for one tax code: each line RoundUp(sales × rate), the gap to the ticket's tax on the last line with tax.</summary>
+        private static decimal[] PosLineTaxes(List<decimal> sales, decimal rate)
+        {
+            decimal[] tax = sales.Select(s => PosRoundUp(s * rate / 100)).ToArray();
+            decimal gap = PosRoundUp(sales.Sum() * rate / 100) - tax.Sum();
+            if (gap != 0)
+            {
+                int last = Array.FindLastIndex(tax, t => t != 0);
+                if (last < 0)
+                    last = sales.FindLastIndex(s => s != 0);
+                if (last >= 0)
+                    tax[last] += gap;
+            }
+            return tax;
+        }
+
+        /// <summary>Writes the re-rounded tax onto the kept tax rows, their lines and the Final* totals of their item group (on the item row).</summary>
+        private static void ApplyTaxRerounding(SqlCommand cmd, object saleReceiptID, DataTable lines, List<TaxFix> fixes)
+        {
+            bool finals = lines.Columns.Contains("FinalTaxAmount") && lines.Columns.Contains("FinalNetSalesTax");
+            foreach (TaxFix fix in fixes)
+            {
+                ExecuteLogged(cmd, "update SaleReceiptDetailTaxDetails set TaxAmount = TaxAmount + @d where SaleReceiptID = @sid and SaleReceiptDetailTaxDetailID = @id",
+                    new SqlParameter("@d", fix.Delta), new SqlParameter("@sid", saleReceiptID), new SqlParameter("@id", fix.TaxRowID));
+                ExecuteLogged(cmd, "update SaleReceiptDetails set TaxAmount = TaxAmount + @d where SaleReceiptDetailID = @id",
+                    new SqlParameter("@d", fix.Delta), new SqlParameter("@id", fix.DetailID));
+                // UpdateFinalSaleReceipt: FinalTotalSales (price + tax - discounts) carries the tax too.
+                if (finals)
+                    ExecuteLogged(cmd, "update SaleReceiptDetails set FinalTaxAmount = FinalTaxAmount + @d, FinalNetSalesTax = FinalNetSalesTax + @d" +
+                        (lines.Columns.Contains("FinalTotalSales") ? ", FinalTotalSales = FinalTotalSales + @d " : " ") +
+                        "where SaleReceiptID = @sid and GroupID = @g and Status <> 2 and (ISNULL(PriceInitial, '') = '' or PriceInitial = 'P' collate Latin1_General_CS_AS)",
+                        new SqlParameter("@d", (double)fix.Delta), new SqlParameter("@sid", saleReceiptID), new SqlParameter("@g", fix.GroupID));
+            }
+        }
+
+        /// <summary>
+        /// SaleReceipt_New.CalculateCashDiscountPerItem, run by the POS refund when the ticket's cash discount percent is not its
+        /// SVC fee percent and cash discount was paid: the cash discount paid is shared over the lines kept, a rounded unit per
+        /// dollar, the gap put on the lines from the bottom up. Lines it skips keep what they have. Returns the lines changed.
+        /// </summary>
+        private static int ApplyCashDiscountPerItem(SqlCommand cmd, object saleReceiptID, decimal cashDiscountPaid, decimal total)
+        {
+            DataTable lines = LoadRows(cmd, "select SaleReceiptDetailID, ISNULL(ExtendedPrice, 0) ExtendedPrice, ISNULL(CashDiscountPerItem, 0) CashDiscountPerItem, " +
+                "ISNULL(IsCompItem, 0) IsCompItem from SaleReceiptDetails where SaleReceiptID = @id and Status <> 2 order by [Range]", saleReceiptID);
+            List<DataRow> rows = lines.Rows.Cast<DataRow>().ToList();
+            decimal[] cd = rows.Select(r => Utility.GetDecimalFromRow("CashDiscountPerItem", r)).ToArray();
+            Func<int, decimal> ext = i => Utility.GetDecimalFromRow("ExtendedPrice", rows[i]);
+            Func<int, bool> skip = i => Convert.ToBoolean(rows[i]["IsCompItem"]) || ext(i) <= 0;
+
+            decimal unit = total > 0 ? PosRoundUp(cashDiscountPaid / total) : 0;
+            decimal shared = 0;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (skip(i)) continue;
+                cd[i] = PosRoundUp(unit * ext(i));
+                shared += cd[i];
+            }
+
+            decimal remaining = cashDiscountPaid - shared;
+            bool open = true;
+            for (int i = rows.Count - 1; i >= 0; i--)
+            {
+                if (remaining == 0) open = false;
+                if (skip(i) || ext(i) - cd[i] <= 0 || !open) continue;
+                if (i == 0)
+                    cd[i] += remaining;
+                else if (ext(i) - cd[i] >= remaining)
+                {
+                    decimal moved = cd[i] + remaining;
+                    if (moved < 0) { cd[i] = 0; remaining = moved; }
+                    else { cd[i] = moved; remaining = 0; open = false; }
+                }
+                else
+                {
+                    decimal room = ext(i) - cd[i];
+                    cd[i] += room;
+                    remaining -= room;
+                }
+            }
+
+            int changed = 0;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (cd[i] == Utility.GetDecimalFromRow("CashDiscountPerItem", rows[i])) continue;
+                ExecuteLogged(cmd, "update SaleReceiptDetails set CashDiscountPerItem = @cd where SaleReceiptDetailID = @id",
+                    new SqlParameter("@cd", cd[i]), new SqlParameter("@id", rows[i]["SaleReceiptDetailID"]));
+                changed++;
+            }
+            return changed;
+        }
+
+        /// <summary>
+        /// SaleReceiptHelperABS.UpdateFinalSaleReceipt, which the POS runs after every refund: the Final* report columns of the
+        /// ticket's lines, summed again over each item group still on the ticket. False (nothing run) on a database missing
+        /// a column it reads.
+        /// </summary>
+        private static bool RunPosFinalTotals(SqlCommand cmd, object saleReceiptID)
+        {
+            cmd.Parameters.Clear();
+            cmd.CommandText = "select (select count(*) from sys.columns where object_id = object_id('SaleReceiptDetails') and name in " +
+                "('FinalQuantity','FinalDiscountAmount','FinalCashDiscount','FinalCoinDiscount','FinalTaxAmount','FinalTotalSales','FinalGrossSales','FinalNetSales'," +
+                "'FinalNetSalesTax','CashDiscountPerItem','CoinDiscountPerItem','ItemDiscountValue','TotalSaleDiscountAmount','StoreDiscountValue','DiscountAmount'," +
+                "'TotalSaleDiscountAmountByCustomer','ItemDiscountByPriceLevelAmount','IsCompItem','PriceInitial','GroupID')) " +
+                "+ (select count(*) from sys.columns where object_id = object_id('Departments') and name in ('Level','DepartmentID','DepartmentName')) " +
+                "+ (select count(*) from sys.columns where object_id = object_id('Items') and name = 'DeptDeptID')";
+            if (Convert.ToInt32(cmd.ExecuteScalar()) != 24)
+                return false;
+
+            ExecuteLogged(cmd, @"WITH FinalSaleReceiptDetails AS (
+    SELECT d.DepartmentID AS ID, d.DepartmentName AS Name, sdi.SaleReceiptDetailID,
+        SUM(v.Quantity) AS FinalQuantity, SUM(v.DiscountAmount) AS FinalDiscountAmount, SUM(v.CashDiscount) AS FinalCashDiscountAmount,
+        SUM(v.CoinDiscount) AS FinalCoinDiscountAmount, SUM(v.TaxAmount) AS FinalTaxAmount, SUM(v.TotalSales) AS FinalTotalSales,
+        SUM(v.GrossSales) AS FinalGrossSales, SUM(v.NetSales) AS FinalNetSales, SUM(v.NetSalesTax) AS FinalNetSalesTax
+    FROM SaleReceiptDetails sdi
+        JOIN SaleReceipts s ON sdi.SaleReceiptID = s.SaleReceiptID
+        JOIN SaleReceiptDetails sda ON sdi.SaleReceiptID = sda.SaleReceiptID AND sda.GroupID = sdi.GroupID AND sda.Status NOT IN (2, 98) AND sda.IsCompItem = 0
+        JOIN Items i ON sdi.ItemID = i.ItemID
+        RIGHT JOIN Departments d ON i.DeptDeptID = d.DepartmentID AND d.DepartmentID != -4 AND d.[Level] = 1
+    OUTER APPLY (
+        SELECT CASE WHEN (sda.PriceInitial IS NULL OR sda.PriceInitial = 'P') THEN sdi.Quantity ELSE 0 END AS Quantity,
+            (sda.ItemDiscountValue + sda.TotalSaleDiscountAmount + sda.StoreDiscountValue + sda.DiscountAmount + sda.TotalSaleDiscountAmountByCustomer
+             + sda.ItemDiscountByPriceLevelAmount) AS DiscountAmount,
+            sda.CashDiscountPerItem AS CashDiscount,
+            sda.CoinDiscountPerItem AS CoinDiscount,
+            sda.TaxAmount AS TaxAmount,
+            (sda.ExtendedPrice + sda.TaxAmount - sda.CashDiscountPerItem - sda.CoinDiscountPerItem) AS TotalSales,
+            (sda.ExtendedPrice + sda.ItemDiscountValue + sda.TotalSaleDiscountAmount + sda.StoreDiscountValue + sda.DiscountAmount
+             + sda.TotalSaleDiscountAmountByCustomer + sda.ItemDiscountByPriceLevelAmount) AS GrossSales,
+            (sda.ExtendedPrice - CASE WHEN (s.CashDiscountAmount > s.SVCFeeAmount) THEN sda.CashDiscountPerItem ELSE 0 END - sda.CoinDiscountPerItem) AS NetSales,
+            (sda.TaxAmount + sda.ExtendedPrice - CASE WHEN (s.CashDiscountAmount > s.SVCFeeAmount) THEN sda.CashDiscountPerItem ELSE 0 END - sda.CoinDiscountPerItem) AS NetSalesTax
+    ) v
+    WHERE s.SaleReceiptID = @id
+    GROUP BY d.DepartmentID, d.DepartmentName, sdi.SaleReceiptDetailID)
+UPDATE srd SET
+    srd.finalQuantity = fsd.FinalQuantity, srd.finalDiscountAmount = fsd.FinalDiscountAmount, srd.finalCashDiscount = fsd.FinalCashDiscountAmount,
+    srd.finalCoinDiscount = fsd.FinalCoinDiscountAmount, srd.finalTaxAmount = fsd.FinalTaxAmount, srd.finalTotalSales = fsd.FinalTotalSales,
+    srd.finalGrossSales = fsd.FinalGrossSales, srd.finalNetSales = fsd.FinalNetSales, srd.finalNetSalesTax = fsd.FinalNetSalesTax
+FROM dbo.SaleReceiptDetails srd
+INNER JOIN FinalSaleReceiptDetails fsd ON srd.SaleReceiptDetailID = fsd.SaleReceiptDetailID", new SqlParameter("@id", saleReceiptID));
+            return true;
+        }
+
         /// <summary>Utility.RoundUp of the POS: 2 decimals, a half cent or more goes up (away from zero).</summary>
         private static decimal PosRoundUp(decimal value)
         {
@@ -4035,10 +4459,27 @@ namespace ThirdPartyTool
             public decimal SvcOld, CdOld, SvcNew, SvcTaxNew, CdNew, CdTaxNew;
             public ServiceCharges Charges;
             public bool ServerApplyTax;
+            /// <summary>The card ticket was saved with no cash discount tax: it stays 0.</summary>
+            public bool KeepCdTaxZero;
             public Dictionary<string, decimal> PaymentCharges;
+            /// <summary>Paid with several payments: what the other payments carry, left as it is.</summary>
+            public bool Multi;
+            /// <summary>The cash discount paid is shared over the lines again (cash, percents differing).</summary>
+            public bool CdPerItem;
+            public decimal OtherSvc, OtherSvcTax, OtherCd, OtherCdTax, OtherTaxByPayment;
+            /// <summary>Another payment of the ticket holding its service charges, and their new values there (else null).</summary>
+            public DataRow ChargeHolder;
+            public Dictionary<string, decimal> HolderCharges;
 
             public decimal TicketDrop => TotalOld - TotalNew;
             public decimal TaxDrop => TaxOld - TaxNew;
+            /// <summary>The chosen payment's SVC fee before and after: the ticket's less what the other payments carry.</summary>
+            public decimal PaySvcOld => SvcOld - OtherSvc;
+            public decimal PaySvcNew => SvcNew - OtherSvc;
+            public decimal PaySvcTaxNew => SvcTaxNew - OtherSvcTax;
+            /// <summary>A cash-like payment gets its SVC fee back as cash discount (one payment: the ticket's cash discount).</summary>
+            public decimal PayCdNew => Multi ? PaySvcNew : CdNew;
+            public decimal PayCdTaxNew => Multi ? PaySvcTaxNew : CdTaxNew;
 
             /// <summary>SaleReceipts columns, as SaleWorkItem.CalculateRefundMasterSaleReceipt + UpdateTicketRefundFinished leave them.</summary>
             public Dictionary<string, decimal> HeaderValues()
@@ -4052,9 +4493,9 @@ namespace ThirdPartyTool
                     values["SVCFeePaidAmount"] = SvcNew;
                     values["SVCFeeTaxPaidAmount"] = SvcTaxNew;
                     values["CashDiscountAmount"] = CdNew;
-                    values["CashDiscountTaxAmount"] = CdTaxNew;
-                    values["CashDiscountPaidAmount"] = cashPaid ? CdNew : 0;
-                    values["CashDiscountTaxPaidAmount"] = cashPaid ? CdTaxNew : 0;
+                    values["CashDiscountTaxAmount"] = KeepCdTaxZero ? 0 : CdTaxNew;
+                    values["CashDiscountPaidAmount"] = Multi ? OtherCd + (IsCash ? PayCdNew : 0) : cashPaid ? CdNew : 0;
+                    values["CashDiscountTaxPaidAmount"] = Multi ? OtherCdTax + (IsCash ? PayCdTaxNew : 0) : cashPaid ? CdTaxNew : 0;
                 }
                 if (HasCharges)
                 {
@@ -4078,12 +4519,12 @@ namespace ThirdPartyTool
             {
                 Dictionary<string, decimal> values = new Dictionary<string, decimal>(PaymentCharges)
                 {
-                    ["SVCFeeAmount"] = SvcNew,
-                    ["SVCFeeTaxAmount"] = SvcTaxNew,
-                    ["CashDiscountAmount"] = IsCash ? CdNew : 0,
-                    ["CashDiscountTaxAmount"] = IsCash ? CdTaxNew : 0,
-                    ["TaxAmountByPaymentModeTaxCustomFee"] = ServerApplyTax ? TaxNew : 0,
-                    ["IsCalculateTaxCustomFee"] = ServerApplyTax && SvcTaxNew != 0 ? 1 : 0,
+                    ["SVCFeeAmount"] = PaySvcNew,
+                    ["SVCFeeTaxAmount"] = PaySvcTaxNew,
+                    ["CashDiscountAmount"] = IsCash ? PayCdNew : 0,
+                    ["CashDiscountTaxAmount"] = IsCash ? PayCdTaxNew : 0,
+                    ["TaxAmountByPaymentModeTaxCustomFee"] = ServerApplyTax ? TaxNew - OtherTaxByPayment : 0,
+                    ["IsCalculateTaxCustomFee"] = ServerApplyTax && PaySvcTaxNew != 0 ? 1 : 0,
                 };
                 // A cash payment carries no card fee after the POS refund.
                 if (IsCash && RowValue(Payment, "MerchantFee") != 0)
@@ -4240,18 +4681,44 @@ namespace ThirdPartyTool
                 if (hasCardFees && !receipt.Table.Columns.Contains(column))
                     throw new RefundStop($"This ticket has an SVC fee / cash discount but the database has no SaleReceipts.{column}." + manual);
 
-            cmd.Parameters.Clear();
-            cmd.CommandText = "select count(*) from SaleReceiptPaymentDetails where SaleReceiptID = @id";
-            cmd.Parameters.AddWithValue("@id", receipt["SaleReceiptID"]);
-            int paymentCount = Convert.ToInt32(cmd.ExecuteScalar());
-            cmd.Parameters.Clear();
-            if (paymentCount != 1)
-                throw new RefundStop($"This ticket has {what} and was paid with more than one payment; the POS shares it per payment." + manual);
+            // The ticket's other payments. Like the POS refund on a selected payment (RedistributeRefundPaymentsForSelectedPayment),
+            // they keep their amounts and fees; the chosen one takes the ticket's new fees less what the others carry.
+            string paymentID = Utility.GetStringFromRow("SaleReceiptPaymentDetailID", payment);
+            List<DataRow> others = LoadRows(cmd, "select * from SaleReceiptPaymentDetails where SaleReceiptID = @id", receipt["SaleReceiptID"]).Rows.Cast<DataRow>()
+                .Where(r => Utility.GetStringFromRow("SaleReceiptPaymentDetailID", r) != paymentID).ToList();
+            bool multi = others.Count > 0;
+            Func<string, decimal> otherSum = column => others.Sum(r => RowValue(r, column));
+            // Service charges sit on one payment, the one that paid them (PaidServiceFee): UpdateServiceCharge writes the
+            // ticket's new ones there and leaves the other payments' at 0. With one payment, that payment.
+            DataRow chargeHolder = payment;
+            if (multi)
+            {
+                List<DataRow> holders = others.Where(r => RowValue(r, "PaidServiceFee") != 0).ToList();
+                if (RowValue(payment, "PaidServiceFee") != 0)
+                    holders.Insert(0, payment);
+                if (hasCharges && holders.Count > 1)
+                    throw new RefundStop("The service charge of this ticket is on more than one payment." + manual);
+                chargeHolder = holders.FirstOrDefault();
+            }
+            hasCharges = hasCharges || (chargeHolder != null && PaymentServiceChargeColumns.Any(c => RowValue(chargeHolder, c) != 0));
 
             int method = Utility.GetIntFromRow("PaymentMethodID", payment);
+            // The POS refund (RedistributeRefundPaymentsFor*) treats every method but Credit whose CashAdjust is not 2 like
+            // cash: the cash discount stays on the payment and it has no card fee. Besides Cash that is the other / third
+            // party methods (DoorDash, UberEats...). Gift card, house account, EBT / debit keep their own money and stop.
             bool isCash = method == 1;
-            if (!isCash && !(method == 2 && before.IsCard))
-                throw new RefundStop($"A ticket with {what} is only worked out again for a cash or card payment." + manual);
+            if (method != 1 && !(method == 2 && before.IsCard))
+            {
+                DataTable methodRow = LoadRows(cmd, "select * from PaymentMethods where PaymentMethodID = @id", method);
+                int methodType = methodRow.Rows.Count == 1 && methodRow.Columns.Contains("PaymentMethodType") ? Utility.GetIntFromRow("PaymentMethodType", methodRow.Rows[0]) : 0;
+                bool otherMethod = method != 2 && method != 3 && method != -5 && methodType != 2 && methodType != 3 && methodType != -5 && methodRow.Rows.Count == 1;
+                if (!otherMethod)
+                    throw new RefundStop($"A ticket with {what} is only worked out again for a cash, card or other (third party) payment." + manual);
+                // SaleWorkItem: the POS refuses a partial refund when a custom payment carries more SVC fee than cash discount.
+                if (RowValue(payment, "SVCFeeAmount") - RowValue(payment, "CashDiscountAmount") > 0)
+                    throw new RefundStop("This ticket was paid with a custom payment method that carries an SVC fee; the POS does not allow a partial refund on it either.");
+                isCash = true;
+            }
             if (isCash)
             {
                 // The POS treats a non-card method with CashAdjust 2 like a card (no cash discount, a card fee).
@@ -4260,7 +4727,7 @@ namespace ThirdPartyTool
                 object cashAdjust = cmd.ExecuteScalar();
                 cmd.Parameters.Clear();
                 if (Utility.GetIntFromObject(cashAdjust) == 2)
-                    throw new RefundStop("The cash payment method is set to charge like a card (CashAdjust 2)." + manual);
+                    throw new RefundStop("The payment method is set to charge like a card (CashAdjust 2)." + manual);
             }
 
             bool svcIsPercent = ConfigText(cmd, "CreditCardConfigValue.SVCFeeType") == "1";
@@ -4289,15 +4756,17 @@ namespace ThirdPartyTool
                     throw new RefundStop("The store's SVC fee is not a percent." + manual);
                 if (taxInFee)
                     throw new RefundStop("The store includes the tax in the SVC fee." + manual);
-                if (isCash && (ConfigText(cmd, "SystemConfigValue.CashRoundingEnabled") ?? "0") != "0")
+                if (method == 1 && (ConfigText(cmd, "SystemConfigValue.CashRoundingEnabled") ?? "0") != "0")
                     throw new RefundStop("The store rounds cash payments." + manual);
-                rules.SvcPercent = svcConfig;
-                rules.CashPercent = ConfigNumber(cmd, "CreditCardConfigValue.CashDiscount");
-                // The POS refuses a refund when the ticket's percents are no longer the store's (CASH_DISCOUNT_INFORMATION ... WAS_CHANGED).
-                if (RowValue(receipt, "SVCFeePercent") != rules.SvcPercent || RowValue(receipt, "CashDiscountPercent") != rules.CashPercent)
-                    throw new RefundStop($"The SVC fee / cash discount percent of this ticket ({RowValue(receipt, "SVCFeePercent"):0.####}% / {RowValue(receipt, "CashDiscountPercent"):0.####}%) " +
-                        $"is not the store's now ({rules.SvcPercent:0.####}% / {rules.CashPercent:0.####}%); the POS refuses this refund too.");
-                if (isCash && rules.SvcPercent != rules.CashPercent && (RowValue(receipt, "CashDiscountAmount") != 0 || RowValue(payment, "CashDiscountAmount") != 0))
+                // The fees are worked out again with the percents saved on the ticket (what the customer was charged at the
+                // sale), not the store's current ones. The POS refuses a refund once those differ (CASH_DISCOUNT_INFORMATION
+                // ... WAS_CHANGED; for a kiosk ticket only the SVC fee percent), so these tickets could not be refunded there;
+                // the check below that the saved fees come out of the formula with these percents, to the cent, still holds.
+                rules.SvcPercent = RowValue(receipt, "SVCFeePercent");
+                rules.CashPercent = RowValue(receipt, "CashDiscountPercent");
+                // Cash discount percent not the SVC fee's, paid in cash: the POS refund shares the cash discount paid over the
+                // lines again (CalculateCashDiscountPerItem). Worked out the same way for a single payment.
+                if (multi && isCash && rules.SvcPercent != rules.CashPercent && (RowValue(receipt, "CashDiscountAmount") != 0 || RowValue(payment, "CashDiscountAmount") != 0))
                     throw new RefundStop("The cash discount percent differs from the SVC fee percent, so the POS shares the cash discount per item." + manual);
 
                 // Tax on the SVC fee (SetupWorkItem): the custom fee tax code has a rate and the store charges an SVC fee.
@@ -4312,6 +4781,8 @@ namespace ThirdPartyTool
                 }
                 rules.ApplyTax = rules.SvcPercent > 0 && rules.TaxRate > 0;
             }
+            // The SVC fee on the service charges goes by the same percent as the ticket's own SVC fee.
+            decimal svcPercent = hasCardFees ? rules.SvcPercent : svcConfig;
 
             bool receiptInfoTax = false;
             decimal guestsBySplit = -1;
@@ -4411,24 +4882,67 @@ namespace ThirdPartyTool
             List<string> off = new List<string>();
             Action<string, decimal, decimal> same = (name, saved, formula) => { if (saved != formula) off.Add($"{name} {saved:0.00##} (formula {formula:0.00##})"); };
             decimal[] now = rules.For(total, tax);
-            same("ticket SVC fee", RowValue(receipt, "SVCFeeAmount"), now[0]);
-            same("ticket SVC fee tax", RowValue(receipt, "SVCFeeTaxAmount"), now[1]);
-            same("ticket cash discount", RowValue(receipt, "CashDiscountAmount"), now[2]);
-            same("ticket cash discount tax", RowValue(receipt, "CashDiscountTaxAmount"), now[3]);
-            same("ticket SVC fee paid", RowValue(receipt, "SVCFeePaidAmount"), now[0]);
-            same("ticket cash discount paid", RowValue(receipt, "CashDiscountPaidAmount"), isCash && now[2] > 0 ? now[2] : 0);
+            // Paid with several payments, the ticket's SVC fee is the payments' own added up (each rounded on its amount): it
+            // may be a cent per payment off the formula on the whole ticket. Its cash discount is no money then (what was given
+            // back is CashDiscountPaidAmount, checked against the payments below).
+            decimal svcSaved = RowValue(receipt, "SVCFeeAmount"), svcTaxSaved = RowValue(receipt, "SVCFeeTaxAmount");
+            decimal slack = multi ? 0.01m * (others.Count + 1) : 0;
+            Action<string, decimal, decimal> near = (name, saved, formula) => { if (Math.Abs(saved - formula) > slack) off.Add($"{name} {saved:0.00##} (formula {formula:0.00##})"); };
+            near("ticket SVC fee", svcSaved, now[0]);
+            near("ticket SVC fee tax", svcTaxSaved, now[1]);
+            if (!multi)
+                same("ticket cash discount", RowValue(receipt, "CashDiscountAmount"), now[2]);
+            // A ticket paid by card is saved with no cash discount tax (the card payment carries none), even when the SVC fee
+            // is taxed and the formula gives one: keep it at 0 then, as it was saved.
+            bool anyCard = !isCash || others.Any(r => RowValue(r, "CashDiscountAmount") == 0 && RowValue(r, "SVCFeeAmount") != 0);
+            bool cdTaxZero = anyCard && now[3] != 0 && RowValue(receipt, "CashDiscountTaxAmount") == 0;
+            if (!multi)
+                same("ticket cash discount tax", RowValue(receipt, "CashDiscountTaxAmount"), cdTaxZero ? 0 : now[3]);
+            same("ticket SVC fee paid", RowValue(receipt, "SVCFeePaidAmount"), svcSaved);
             same("ticket paid", RowValue(receipt, "PaidAmount"), total);
-            same("payment SVC fee", RowValue(payment, "SVCFeeAmount"), now[0]);
-            same("payment SVC fee tax", RowValue(payment, "SVCFeeTaxAmount"), now[1]);
-            same("payment cash discount", RowValue(payment, "CashDiscountAmount"), isCash ? now[2] : 0);
-            same("payment cash discount tax", RowValue(payment, "CashDiscountTaxAmount"), isCash ? now[3] : 0);
-            same("payment amount", Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn"), total);
+            if (!multi)
+            {
+                same("ticket cash discount paid", RowValue(receipt, "CashDiscountPaidAmount"), isCash && now[2] > 0 ? now[2] : 0);
+                same("payment SVC fee", RowValue(payment, "SVCFeeAmount"), now[0]);
+                same("payment SVC fee tax", RowValue(payment, "SVCFeeTaxAmount"), now[1]);
+                same("payment cash discount", RowValue(payment, "CashDiscountAmount"), isCash ? now[2] : 0);
+                same("payment cash discount tax", RowValue(payment, "CashDiscountTaxAmount"), isCash ? now[3] : 0);
+                same("payment amount", Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn"), total);
+                // Cash discount shared over the lines (percents differing, paid in cash): the lines add up to what was paid.
+                if (isCash && RowValue(receipt, "SVCFeePercent") != RowValue(receipt, "CashDiscountPercent") && RowValue(receipt, "CashDiscountPaidAmount") > 0)
+                {
+                    if (!before.Lines.Columns.Contains("CashDiscountPerItem"))
+                        throw new RefundStop("This ticket shares its cash discount over the items but the database has no SaleReceiptDetails.CashDiscountPerItem." + manual);
+                    same("lines cash discount", before.Lines.Rows.Cast<DataRow>().Where(r => Utility.GetIntFromRow("Status", r) != 2).Sum(r => RowValue(r, "CashDiscountPerItem")),
+                        RowValue(receipt, "CashDiscountPaidAmount"));
+                }
+            }
+            else
+            {
+                // Paid with several payments: each carries the SVC fee on its own amount, and a cash-like one the same
+                // cash discount back (so the percents must be the same); the payments add up to the ticket.
+                if (isCash && rules.SvcPercent != rules.CashPercent)
+                    throw new RefundStop("The cash discount percent differs from the SVC fee percent, so the POS shares the cash discount per item." + manual);
+                same("payments SVC fee", otherSum("SVCFeeAmount") + RowValue(payment, "SVCFeeAmount"), svcSaved);
+                same("payments SVC fee tax", otherSum("SVCFeeTaxAmount") + RowValue(payment, "SVCFeeTaxAmount"), svcTaxSaved);
+                same("ticket cash discount paid = payments", RowValue(receipt, "CashDiscountPaidAmount"), otherSum("CashDiscountAmount") + RowValue(payment, "CashDiscountAmount"));
+                same("ticket cash discount tax paid = payments", RowValue(receipt, "CashDiscountTaxPaidAmount"), otherSum("CashDiscountTaxAmount") + RowValue(payment, "CashDiscountTaxAmount"));
+                same("payment cash discount", RowValue(payment, "CashDiscountAmount"), isCash ? RowValue(payment, "SVCFeeAmount") : 0);
+                same("payment cash discount tax", RowValue(payment, "CashDiscountTaxAmount"), isCash ? RowValue(payment, "SVCFeeTaxAmount") : 0);
+                same("payments amount", others.Sum(r => Utility.GetDecimalFromRow("AmountTendered", r) - RowValue(r, "AmountReturn"))
+                    + Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn"), total);
+                if (RowValue(payment, "SVCFeeAmount") < 0 || others.Any(r => RowValue(r, "SVCFeeAmount") < 0))
+                    off.Add("a payment with a negative SVC fee");
+            }
 
             decimal merchantPercent = RowValue(payment, "MerchantFeePercent");
             decimal storeMerchantPercent = ConfigNumber(cmd, "CreditCardConfigValue.MerchantFee");
             bool serverApplyNow = receiptInfoTax || RowValue(receipt, "SVCFeeTaxAmount") != 0;
             if (serverApplyNow && taxInFee && hasCharges)
                 throw new RefundStop("The store includes the tax in the SVC fee." + manual);
+            // The ticket tax the SVC fee tax was worked on is shared over the payments (CalculateTaxAmountByPaymentModeTaxCustomFee).
+            if (multi && serverApplyNow)
+                same("payments TaxAmountByPaymentModeTaxCustomFee", otherSum("TaxAmountByPaymentModeTaxCustomFee") + RowValue(payment, "TaxAmountByPaymentModeTaxCustomFee"), tax);
 
             ServiceCharges chargesNow = new ServiceCharges(), chargesAfter = new ServiceCharges();
             decimal totalNew, taxNew;
@@ -4488,22 +5002,35 @@ namespace ThirdPartyTool
             }
 
             // The payment's service charge columns must be what ReUpdateServiceCharge gives for the ticket as saved.
-            Dictionary<string, decimal> paymentNow = PaymentServiceCharges(chargesNow, before.IsCard, serverApplyNow, svcConfig, svcIsPercent, merchantPercent, storeMerchantPercent);
-            foreach (var column in paymentNow)
+            // The payment holding the service charges (the chosen one, or another of a ticket paid several ways): card or not,
+            // and its own card fee rate.
+            bool holderIsCard = chargeHolder == payment ? before.IsCard : chargeHolder != null && Utility.GetIntFromRow("PaymentMethodID", chargeHolder) == 2;
+            decimal holderPercent = chargeHolder == null ? 0 : RowValue(chargeHolder, "MerchantFeePercent");
+            Dictionary<string, decimal> paymentNow = PaymentServiceCharges(chargesNow, holderIsCard, serverApplyNow, svcPercent, svcIsPercent, holderPercent, storeMerchantPercent);
+            foreach (DataRow row in new[] { payment }.Concat(others))
             {
-                // Only the service charge amounts are compared. The SVC fee / card fee shares (SVCFeeFor*, MerchantFeeFor*)
-                // are spread differently when the ticket is paid (the rounding cent moves between them) than when the POS
-                // refund rewrites them (ReUpdateServiceCharge, no spreading), and they follow the store rate of the day.
-                if (column.Key.StartsWith("SVCFeeFor", StringComparison.Ordinal) || column.Key.StartsWith("MerchantFeeFor", StringComparison.Ordinal))
-                    continue;
-                if (payment.Table.Columns.Contains(column.Key))
-                    same("payment " + column.Key, RowValue(payment, column.Key), column.Value);
+                bool holds = row == chargeHolder;
+                string name = row == payment ? "payment " : $"payment {Utility.GetStringFromRow("SaleReceiptPaymentDetailID", row)} ";
+                foreach (var column in paymentNow)
+                {
+                    // Only the service charge amounts are compared. The SVC fee / card fee shares (SVCFeeFor*, MerchantFeeFor*)
+                    // are spread differently when the ticket is paid (the rounding cent moves between them) than when the POS
+                    // refund rewrites them (ReUpdateServiceCharge, no spreading), and they follow the store rate of the day.
+                    if (column.Key.StartsWith("SVCFeeFor", StringComparison.Ordinal) || column.Key.StartsWith("MerchantFeeFor", StringComparison.Ordinal))
+                        continue;
+                    if (row.Table.Columns.Contains(column.Key))
+                        same(name + column.Key, RowValue(row, column.Key), holds ? column.Value : 0);
+                }
             }
 
             if (off.Count > 0)
                 throw new RefundStop($"The fees on this ticket do not match the POS formulas ({string.Join(", ", off)})." + manual);
 
             decimal[] after = rules.For(totalNew, taxNew);
+            // (A refund larger than the payment is stopped by the caller, with that reason.)
+            bool paymentCovers = Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn") - (total - totalNew) >= 0;
+            if (multi && paymentCovers && (after[0] - otherSum("SVCFeeAmount") < 0 || after[1] - otherSum("SVCFeeTaxAmount") < 0))
+                throw new RefundStop("After the refund the ticket's SVC fee is less than what the other payments carry; refund from another payment." + manual);
             bool serverApply = receiptInfoTax || after[1] != 0;
             return new RefundFeePlan
             {
@@ -4518,16 +5045,30 @@ namespace ThirdPartyTool
                 TaxOld = tax,
                 TotalNew = totalNew,
                 TaxNew = taxNew,
-                SvcOld = now[0],
+                SvcOld = svcSaved,
                 CdOld = now[2],
                 SvcNew = after[0],
                 SvcTaxNew = after[1],
                 CdNew = after[2],
                 CdTaxNew = after[3],
+                KeepCdTaxZero = cdTaxZero,
+                Multi = multi,
+                // SaleReceipt_New.CalculateCashDiscountPerItem runs on the ticket's percents and the cash discount paid after the refund.
+                CdPerItem = hasCardFees && isCash && !multi && RowValue(receipt, "SVCFeePercent") != RowValue(receipt, "CashDiscountPercent") && after[2] > 0,
+                OtherSvc = otherSum("SVCFeeAmount"),
+                OtherSvcTax = otherSum("SVCFeeTaxAmount"),
+                OtherCd = otherSum("CashDiscountAmount"),
+                OtherCdTax = otherSum("CashDiscountTaxAmount"),
+                OtherTaxByPayment = otherSum("TaxAmountByPaymentModeTaxCustomFee"),
                 Charges = chargesAfter,
                 // SaleReceipt_New.ResolveIsApplyTaxCustomFee, on the ticket as the POS saves it.
                 ServerApplyTax = serverApply,
-                PaymentCharges = PaymentServiceCharges(chargesAfter, before.IsCard, serverApply, svcConfig, svcIsPercent, merchantPercent, storeMerchantPercent),
+                PaymentCharges = PaymentServiceCharges(chargeHolder == payment ? chargesAfter : new ServiceCharges(), before.IsCard, serverApply, svcPercent, svcIsPercent, merchantPercent, storeMerchantPercent),
+                ChargeHolder = chargeHolder != null && chargeHolder != payment && hasCharges ? chargeHolder : null,
+                HolderCharges = chargeHolder != null && chargeHolder != payment && hasCharges
+                    ? PaymentServiceCharges(chargesAfter, holderIsCard, serverApply, svcPercent, svcIsPercent, holderPercent, storeMerchantPercent)
+                        .Where(v => chargeHolder.Table.Columns.Contains(v.Key)).ToDictionary(v => v.Key, v => v.Value)
+                    : null,
             };
         }
 
@@ -4577,17 +5118,41 @@ namespace ThirdPartyTool
             ExecuteLogged(cmd, sql.ToString(), parameters.ToArray());
         }
 
-        /// <summary>The card row's CreditCardInfo with the SVC fee amounts of the refund (null when there is nothing to change).</summary>
-        private static string WithCardInfoFees(string info, decimal svcFee, decimal svcFeeTax)
+        /// <summary>
+        /// The card row's CreditCardInfo with the SVC fee amounts of the refund and its new card fee (null when there is
+        /// nothing to change). MerchantFee in the JSON is the card fee as an amount (it equals the row's MerchantFee on
+        /// kiosk and POS sales alike), so it follows the fee only while it still is that amount; a percent is left alone.
+        /// </summary>
+        private static string WithCardInfoFees(string info, RefundFeePlan fees, decimal oldMerchantFee, decimal? newMerchantFee)
         {
             if (string.IsNullOrWhiteSpace(info))
                 return null;
             try
             {
                 Newtonsoft.Json.Linq.JObject json = Newtonsoft.Json.Linq.JObject.Parse(info);
-                json["SVCFeeAmount"] = svcFee;
-                json["SVCFeeTaxAmount"] = svcFeeTax;
-                return json.ToString(Newtonsoft.Json.Formatting.None);
+                bool changed = false;
+                if (fees != null)
+                {
+                    // Paid with several payments, the JSON holds either this payment's SVC fee or the whole ticket's:
+                    // it follows the one it holds (anything but this payment's is the ticket's).
+                    Newtonsoft.Json.Linq.JToken saved = json["SVCFeeAmount"];
+                    bool ticketWide = fees.Multi && saved != null
+                        && (saved.Type == Newtonsoft.Json.Linq.JTokenType.Float || saved.Type == Newtonsoft.Json.Linq.JTokenType.Integer)
+                        && saved.ToObject<decimal>() != fees.PaySvcOld;
+                    // Written with two decimals, as the POS writes them (a money column read back carries four).
+                    json["SVCFeeAmount"] = Math.Round(ticketWide ? fees.SvcNew : fees.PaySvcNew, 2);
+                    json["SVCFeeTaxAmount"] = Math.Round(ticketWide ? fees.SvcTaxNew : fees.PaySvcTaxNew, 2);
+                    changed = true;
+                }
+                Newtonsoft.Json.Linq.JToken fee = json["MerchantFee"];
+                if (newMerchantFee.HasValue && newMerchantFee.Value != oldMerchantFee && fee != null
+                    && (fee.Type == Newtonsoft.Json.Linq.JTokenType.Float || fee.Type == Newtonsoft.Json.Linq.JTokenType.Integer)
+                    && fee.ToObject<decimal>() == oldMerchantFee)
+                {
+                    json["MerchantFee"] = Math.Round(newMerchantFee.Value, 2);
+                    changed = true;
+                }
+                return changed ? json.ToString(Newtonsoft.Json.Formatting.None) : null;
             }
             catch (Newtonsoft.Json.JsonException)
             {
