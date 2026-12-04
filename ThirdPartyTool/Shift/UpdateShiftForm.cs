@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Data;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.Linq;
 using System.Windows.Forms;
@@ -27,8 +28,15 @@ namespace ThirdPartyTool.Shift
         private static readonly Color CashInText = Color.FromArgb(46, 125, 50);
         private static readonly Color CashOutText = Color.FromArgb(198, 40, 40);
         private static readonly Color ErrorText = Color.FromArgb(198, 40, 40);
+        private static readonly Color FrameBorder = Color.FromArgb(224, 224, 224);
+        private static readonly Color GridLine = Color.FromArgb(238, 238, 238);
+        private static readonly Color InputBorder = Color.FromArgb(206, 206, 206);
+        private static readonly Color BoxBorder = Color.FromArgb(189, 189, 189);
 
-        private const int ContentLeft = 24, ContentWidth = 712, RowHeight = 36, MaxVisibleRows = 6;
+        private const int ContentLeft = 24, ContentWidth = 772, RowHeight = 40, HeaderHeight = 34, MaxVisibleRows = 6;
+        /// <summary>Text inset of every cell: an input box sits 4-5 px inside the cell, its text (and the editor) inside the box.</summary>
+        private static readonly Padding CellPadding = new Padding(10, 6, 10, 6);
+        private static readonly Padding PickPadding = new Padding(10, 6, 26, 6);
         private const decimal MaxAmount = 999999.99m;
         private const string TimeFormat = "MM/dd/yy hh:mm tt";
         private const string CashInName = "Cash In", CashOutName = "Cash Out";
@@ -40,8 +48,11 @@ namespace ThirdPartyTool.Shift
         private readonly Label lblNoCash = new Label();
         private readonly Label lblCashError = new Label();
         private readonly Label lblRecordedBy = new Label();
-        private readonly ComboBox cboRecordedBy = new ComboBox();
+        private readonly PickerBox pickRecordedBy = new PickerBox();
+        private readonly Panel pnlCashFrame = new Panel();
         private readonly DataGridView dgvCash = new DataGridView();
+        private ContextMenuStrip choiceMenu;
+        private int hoverRemoveRow = -1;
 
         private readonly DataGridViewTextBoxColumn colTime = new DataGridViewTextBoxColumn();
         private readonly DataGridViewTextBoxColumn colType = new DataGridViewTextBoxColumn();
@@ -125,25 +136,23 @@ namespace ThirdPartyTool.Shift
             lblRecordedBy.Font = new Font("Roboto", 9.75F, FontStyle.Bold);
             lblRecordedBy.ForeColor = LabelText;
             lblRecordedBy.Text = "New entries recorded by";
-            cboRecordedBy.DropDownStyle = ComboBoxStyle.DropDownList;
-            cboRecordedBy.Font = new Font("Roboto", 9.75F);
-            cboRecordedBy.Width = 260;
-            cboRecordedBy.DisplayMember = "Text";
-            cboRecordedBy.ValueMember = "Id";
-            cboRecordedBy.SelectedIndexChanged += (s, e) => ShowCashError("");
+            pickRecordedBy.Font = new Font("Roboto", 9.75F);
+            pickRecordedBy.Size = new Size(300, 36);
+            pickRecordedBy.OpenChoices += (s, e) => ShowRecordedByChoices();
 
+            // Time and type are locked per cell (saved entries), not per column: a column's ReadOnly would lock the
+            // cells of a new entry too.
             colTime.HeaderText = "Time";
-            colTime.ReadOnly = true;
-            colTime.Width = 128;
+            colTime.Width = 138;
             colType.HeaderText = "Type";
-            colType.ReadOnly = true;
-            colType.Width = 92;
+            colType.Width = 104;
             colReason.HeaderText = "Reason";
-            colReason.Width = 140;
+            colReason.Width = 144;
             colReason.DisplayStyle = DataGridViewComboBoxDisplayStyle.Nothing;
             colReason.FlatStyle = FlatStyle.Flat;
+            colReason.DefaultCellStyle.Padding = PickPadding;
             colAmount.HeaderText = "Amount";
-            colAmount.Width = 92;
+            colAmount.Width = 100;
             colAmount.ValueType = typeof(decimal);
             colAmount.DefaultCellStyle.Format = "c2";
             colAmount.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
@@ -152,14 +161,11 @@ namespace ThirdPartyTool.Shift
             colComment.Width = 110;
             colComment.MaxInputLength = 200;   // DropPayout.Comment nvarchar(200)
             colRecipient.HeaderText = "Recipient";
-            colRecipient.Width = 94;
+            colRecipient.Width = 110;
             colRecipient.MaxInputLength = 50;  // DropPayout.Recipient nvarchar(50)
             colRemove.HeaderText = "";
             colRemove.ReadOnly = true;
-            colRemove.Width = 30;
-            colRemove.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
-            colRemove.DefaultCellStyle.Padding = new Padding(0);
-            colRemove.DefaultCellStyle.ForeColor = Muted;
+            colRemove.Width = 34;
             foreach (DataGridViewColumn c in new DataGridViewColumn[] { colTime, colType, colReason, colAmount, colComment, colRecipient, colRemove })
                 c.SortMode = DataGridViewColumnSortMode.NotSortable;
 
@@ -169,11 +175,11 @@ namespace ThirdPartyTool.Shift
             dgvCash.AllowUserToResizeRows = false;
             dgvCash.AutoGenerateColumns = false;
             dgvCash.BackgroundColor = Color.White;
-            dgvCash.BorderStyle = BorderStyle.FixedSingle;
+            dgvCash.BorderStyle = BorderStyle.None;
             dgvCash.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
             dgvCash.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
             dgvCash.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-            dgvCash.ColumnHeadersHeight = RowHeight;
+            dgvCash.ColumnHeadersHeight = HeaderHeight;
             dgvCash.EnableHeadersVisualStyles = false;
             dgvCash.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
             {
@@ -182,21 +188,22 @@ namespace ThirdPartyTool.Shift
                 ForeColor = LabelText,
                 SelectionBackColor = HeaderBack,
                 SelectionForeColor = LabelText,
-                Font = new Font("Roboto", 9.75F, FontStyle.Bold),
-                Padding = new Padding(6, 0, 6, 0),
+                Font = new Font("Roboto", 9F, FontStyle.Bold),
+                Padding = CellPadding,
             };
             dgvCash.DefaultCellStyle = new DataGridViewCellStyle
             {
                 Alignment = DataGridViewContentAlignment.MiddleLeft,
                 BackColor = Color.White,
                 ForeColor = Ink,
-                SelectionBackColor = Color.FromArgb(232, 240, 254),
+                // The current cell shows by its blue box, not by a selection colour.
+                SelectionBackColor = Color.White,
                 SelectionForeColor = Ink,
                 Font = new Font("Roboto", 9.75F),
-                Padding = new Padding(6, 0, 6, 0),
+                Padding = CellPadding,
                 WrapMode = DataGridViewTriState.False,
             };
-            dgvCash.GridColor = Color.FromArgb(235, 235, 235);
+            dgvCash.GridColor = GridLine;
             dgvCash.RowHeadersVisible = false;
             dgvCash.RowTemplate.Height = RowHeight;
             dgvCash.MultiSelect = false;
@@ -210,16 +217,25 @@ namespace ThirdPartyTool.Shift
             dgvCash.CellValidating += DgvCash_CellValidating;
             dgvCash.CellEndEdit += (s, e) => { dgvCash.Rows[e.RowIndex].Cells[e.ColumnIndex].ErrorText = ""; ShowCashError(""); };
             dgvCash.CellFormatting += DgvCash_CellFormatting;
+            dgvCash.CellPainting += DgvCash_CellPainting;
             dgvCash.CellClick += DgvCash_CellClick;
             dgvCash.CellValueChanged += DgvCash_CellValueChanged;
-            dgvCash.CurrentCellDirtyStateChanged += (s, e) =>
-            {
-                // A pick in a drop-down counts at once (so a new entry's reasons follow its type).
-                if (dgvCash.IsCurrentCellDirty && dgvCash.CurrentCell is DataGridViewComboBoxCell)
-                    dgvCash.CommitEdit(DataGridViewDataErrorContexts.Commit);
-            };
+            // Type and reason are picked from a list (see ShowCellChoices), never typed into a drop-down editor.
+            dgvCash.CellBeginEdit += (s, e) => { if (dgvCash.Rows[e.RowIndex].Cells[e.ColumnIndex] is DataGridViewComboBoxCell) e.Cancel = true; };
+            dgvCash.KeyDown += DgvCash_KeyDown;
+            dgvCash.CellMouseEnter += (s, e) => SetRemoveHover(e.RowIndex >= 0 && e.ColumnIndex == colRemove.Index && IsNewRow(e.RowIndex) ? e.RowIndex : -1);
+            dgvCash.CellMouseLeave += (s, e) => SetRemoveHover(-1);
+            dgvCash.CurrentCellChanged += (s, e) => dgvCash.Invalidate();
+            dgvCash.Enter += (s, e) => dgvCash.Invalidate();
+            dgvCash.Leave += (s, e) => dgvCash.Invalidate();
             dgvCash.DataError += (s, e) => { e.ThrowException = false; };
             dgvCash.EditingControlShowing += DgvCash_EditingControlShowing;
+
+            // A light 1 px frame around the list (the grid's own FixedSingle border is black).
+            pnlCashFrame.BackColor = FrameBorder;
+            pnlCashFrame.Padding = new Padding(1);
+            dgvCash.Dock = DockStyle.Fill;
+            pnlCashFrame.Controls.Add(dgvCash);
 
             panel1.Controls.Add(lblCashTitle);
             panel1.Controls.Add(lnkAdd);
@@ -227,8 +243,24 @@ namespace ThirdPartyTool.Shift
             panel1.Controls.Add(lblNoCash);
             panel1.Controls.Add(lblCashError);
             panel1.Controls.Add(lblRecordedBy);
-            panel1.Controls.Add(cboRecordedBy);
-            panel1.Controls.Add(dgvCash);
+            panel1.Controls.Add(pickRecordedBy);
+            panel1.Controls.Add(pnlCashFrame);
+        }
+
+        private bool IsNewRow(int rowIndex)
+        {
+            return rowIndex >= 0 && rowIndex < dgvCash.Rows.Count && (dgvCash.Rows[rowIndex].Tag as CashMoveEdit)?.IsNew == true;
+        }
+
+        private void SetRemoveHover(int rowIndex)
+        {
+            if (hoverRemoveRow == rowIndex)
+                return;
+            int old = hoverRemoveRow;
+            hoverRemoveRow = rowIndex;
+            dgvCash.Cursor = rowIndex >= 0 ? Cursors.Hand : Cursors.Default;
+            if (old >= 0 && old < dgvCash.Rows.Count) dgvCash.InvalidateCell(colRemove.Index, old);
+            if (rowIndex >= 0) dgvCash.InvalidateCell(colRemove.Index, rowIndex);
         }
 
         private sealed class EmployeeChoice
@@ -249,13 +281,56 @@ namespace ThirdPartyTool.Shift
                 foreach (DataRow r in employees.Rows)
                     list.Add(new EmployeeChoice { Id = Convert.ToInt32(r["EmployeeID"]), Text = $"{Convert.ToString(r["EmployeeName"]).Trim()}  (#{r["EmployeeID"]})" });
             }
-            cboRecordedBy.DataSource = list;
-            cboRecordedBy.SelectedValue = list.Any(e => e.Id == defaultEmployeeID) ? defaultEmployeeID : 0;
+            employeeChoices = list;
+            SetRecordedBy(list.FirstOrDefault(e => e.Id == defaultEmployeeID) ?? list[0]);
         }
+
+        private List<EmployeeChoice> employeeChoices = new List<EmployeeChoice> { new EmployeeChoice { Id = 0, Text = "Pick an employee" } };
+        private int recordedByID;
 
         private int RecordedByID
         {
-            get { return cboRecordedBy.SelectedValue is int id ? id : 0; }
+            get { return recordedByID; }
+        }
+
+        private void SetRecordedBy(EmployeeChoice choice)
+        {
+            recordedByID = choice.Id;
+            pickRecordedBy.Text = choice.Text;
+            pickRecordedBy.IsPlaceholder = choice.Id == 0;
+            ShowCashError("");
+        }
+
+        private void ShowRecordedByChoices()
+        {
+            ShowChoices(pickRecordedBy, new Rectangle(Point.Empty, pickRecordedBy.Size),
+                employeeChoices.Where(e => e.Id != 0).Select(e => Tuple.Create(e.Text, e.Id == recordedByID, (Action)(() => SetRecordedBy(e)))));
+        }
+
+        /// <summary>
+        /// Lists the choices under <paramref name="area"/> (in <paramref name="owner"/>'s coordinates); a click on one runs it.
+        /// Used for the type and reason of an entry and for the employee, so they all look and work alike.
+        /// </summary>
+        private void ShowChoices(Control owner, Rectangle area, IEnumerable<Tuple<string, bool, Action>> choices)
+        {
+            choiceMenu?.Dispose();
+            choiceMenu = new ContextMenuStrip
+            {
+                Font = new Font("Roboto", 9.75F),
+                ShowImageMargin = false,
+                ShowCheckMargin = true,
+                MinimumSize = new Size(area.Width, 0),
+            };
+            foreach (Tuple<string, bool, Action> c in choices)
+            {
+                // "&&": a "&" in a name is shown, not taken as a mnemonic.
+                ToolStripMenuItem item = new ToolStripMenuItem(c.Item1.Replace("&", "&&")) { Checked = c.Item2, Padding = new Padding(0, 3, 0, 3) };
+                Action pick = c.Item3;
+                item.Click += (s, e) => pick();
+                choiceMenu.Items.Add(item);
+            }
+            if (choiceMenu.Items.Count > 0)
+                choiceMenu.Show(owner, new Point(area.Left, area.Bottom + 2));
         }
 
         /// <summary>
@@ -329,6 +404,8 @@ namespace ThirdPartyTool.Shift
             row.Tag = m;
             row.Cells[colTime.Index].Value = m.DateCreated == DateTime.MinValue ? "" : m.DateCreated.ToString(TimeFormat, CultureInfo.InvariantCulture);
             row.Cells[colType.Index].Value = CashMoveEdit.TypeName(m.Type);
+            row.Cells[colTime.Index].ReadOnly = true;   // type and time stay as entered on the POS
+            row.Cells[colType.Index].ReadOnly = true;
             row.Cells[colAmount.Index].Value = m.OldAmount;
             row.Cells[colComment.Index].Value = m.OldComment;
             row.Cells[colRecipient.Index].Value = m.OldRecipient;
@@ -392,6 +469,7 @@ namespace ThirdPartyTool.Shift
             timeCell.ReadOnly = false;
 
             DataGridViewComboBoxCell typeCell = new DataGridViewComboBoxCell { DisplayStyle = DataGridViewComboBoxDisplayStyle.Nothing, FlatStyle = FlatStyle.Flat };
+            typeCell.Style.Padding = PickPadding;
             typeCell.Items.AddRange(types.Cast<object>().ToArray());
             row.Cells[colType.Index] = typeCell;
             typeCell.Value = types[0];
@@ -399,7 +477,6 @@ namespace ThirdPartyTool.Shift
 
             ApplyNewEntryType(row, m);
             row.Cells[colAmount.Index].Value = null;
-            row.Cells[colRemove.Index].Value = "✕";
             row.Cells[colRemove.Index].ToolTipText = "Remove this new entry";
 
             ArrangeLayout();
@@ -440,17 +517,180 @@ namespace ThirdPartyTool.Shift
 
         private void DgvCash_CellClick(object sender, DataGridViewCellEventArgs e)
         {
-            if (e.RowIndex < 0 || e.ColumnIndex != colRemove.Index)
+            if (e.RowIndex < 0 || e.ColumnIndex < 0)
                 return;
             DataGridViewRow row = dgvCash.Rows[e.RowIndex];
+            if (e.ColumnIndex != colRemove.Index)
+            {
+                if (row.Cells[e.ColumnIndex] is DataGridViewComboBoxCell)
+                    ShowCellChoices(row.Cells[e.ColumnIndex]);
+                return;
+            }
             if (!(row.Tag is CashMoveEdit m) || !m.IsNew)
                 return;
             dgvCash.CancelEdit();
             dgvCash.CurrentCell = null;
             moves.Remove(m);
             dgvCash.Rows.Remove(row);
+            hoverRemoveRow = -1;
+            dgvCash.Cursor = Cursors.Default;
             ShowCashError("");
             ArrangeLayout();
+        }
+
+        /// <summary>Space, F4 or Alt+Down on a type / reason cell lists its choices, as a click does.</summary>
+        private void DgvCash_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (dgvCash.CurrentCell is DataGridViewComboBoxCell cell
+                && (e.KeyCode == Keys.Space || e.KeyCode == Keys.F4 || (e.Alt && e.KeyCode == Keys.Down)))
+            {
+                ShowCellChoices(cell);
+                e.Handled = true;
+            }
+        }
+
+        /// <summary>The type (new entry) or reason choices of a cell, listed under it; a pick goes straight into the cell.</summary>
+        private void ShowCellChoices(DataGridViewCell cell)
+        {
+            if (!IsInputCell(cell))
+                return;
+            Rectangle area = InputBox(dgvCash.GetCellDisplayRectangle(cell.ColumnIndex, cell.RowIndex, false));
+            List<Tuple<string, bool, Action>> choices = new List<Tuple<string, bool, Action>>();
+            DataGridViewComboBoxCell combo = (DataGridViewComboBoxCell)cell;
+            if (combo.DataSource is List<ReasonChoice> reasons)
+            {
+                foreach (ReasonChoice r in reasons)
+                    choices.Add(Tuple.Create(r.Text, string.Equals(Convert.ToString(combo.Value), r.Id, StringComparison.Ordinal), (Action)(() => PickCellValue(combo, r.Id))));
+            }
+            else
+            {
+                foreach (object item in combo.Items)
+                    choices.Add(Tuple.Create(Convert.ToString(item), Equals(combo.Value, item), (Action)(() => PickCellValue(combo, item))));
+            }
+            ShowChoices(dgvCash, area, choices);
+        }
+
+        private void PickCellValue(DataGridViewComboBoxCell cell, object value)
+        {
+            if (cell.DataGridView == null)
+                return; // the row was removed while the list was open
+            cell.Value = value;
+            cell.ErrorText = "";
+            ShowCashError("");
+            dgvCash.InvalidateRow(cell.RowIndex);
+        }
+
+        /// <summary>A cell the user can change: drawn as an input box.</summary>
+        private bool IsInputCell(DataGridViewCell cell)
+        {
+            return cell != null && cell.RowIndex >= 0 && cell.ColumnIndex != colRemove.Index && !cell.ReadOnly
+                && dgvCash.Rows[cell.RowIndex].Tag is CashMoveEdit;
+        }
+
+        /// <summary>The input box inside a cell (cell bounds less 4 px around, the grid line kept clear).</summary>
+        private static Rectangle InputBox(Rectangle cell)
+        {
+            return new Rectangle(cell.X + 4, cell.Y + 5, cell.Width - 9, cell.Height - 11);
+        }
+
+        private static GraphicsPath RoundedRect(Rectangle r, int radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            int d = radius * 2;
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        private static void DrawBox(Graphics g, Rectangle box, Color fill, Color border, int radius)
+        {
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath path = RoundedRect(box, radius))
+            using (SolidBrush b = new SolidBrush(fill))
+            using (Pen p = new Pen(border))
+            {
+                g.FillPath(b, path);
+                g.DrawPath(p, path);
+            }
+            g.SmoothingMode = old;
+        }
+
+        private static void DrawChevron(Graphics g, int right, int centerY, Color color)
+        {
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen p = new Pen(color, 1.6f))
+                g.DrawLines(p, new[] { new Point(right - 14, centerY - 2), new Point(right - 10, centerY + 2), new Point(right - 6, centerY - 2) });
+            g.SmoothingMode = old;
+        }
+
+        private bool CellChanged(DataGridViewRow row, CashMoveEdit m, int column)
+        {
+            if (m.IsNew)
+                return false;
+            ReadRow(row, m);
+            return (column == colAmount.Index && m.AmountChanged)
+                || (column == colReason.Index && m.ReasonChanged)
+                || (column == colComment.Index && m.CommentChanged)
+                || (column == colRecipient.Index && m.RecipientChanged);
+        }
+
+        private void DgvCash_CellPainting(object sender, DataGridViewCellPaintingEventArgs e)
+        {
+            if (e.ColumnIndex < 0)
+                return;
+            if (e.RowIndex < 0)
+            {
+                // Header: a line under it, like the lines between the rows.
+                e.Paint(e.CellBounds, DataGridViewPaintParts.All & ~DataGridViewPaintParts.Focus);
+                using (Pen p = new Pen(FrameBorder))
+                    e.Graphics.DrawLine(p, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
+                e.Handled = true;
+                return;
+            }
+
+            DataGridViewRow row = dgvCash.Rows[e.RowIndex];
+            DataGridViewCell cell = row.Cells[e.ColumnIndex];
+            CashMoveEdit m = row.Tag as CashMoveEdit;
+            e.Paint(e.CellBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.Border);
+
+            if (e.ColumnIndex == colRemove.Index)
+            {
+                if (m?.IsNew == true)
+                {
+                    bool hover = e.RowIndex == hoverRemoveRow;
+                    int cx = e.CellBounds.Left + e.CellBounds.Width / 2 - 2, cy = e.CellBounds.Top + e.CellBounds.Height / 2;
+                    SmoothingMode old = e.Graphics.SmoothingMode;
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    if (hover)
+                        using (SolidBrush b = new SolidBrush(Color.FromArgb(253, 236, 236)))
+                            e.Graphics.FillEllipse(b, cx - 11, cy - 11, 22, 22);
+                    using (Pen p = new Pen(hover ? CashOutText : Muted, 1.6f))
+                    {
+                        e.Graphics.DrawLine(p, cx - 4, cy - 4, cx + 4, cy + 4);
+                        e.Graphics.DrawLine(p, cx + 4, cy - 4, cx - 4, cy + 4);
+                    }
+                    e.Graphics.SmoothingMode = old;
+                }
+                e.Handled = true;
+                return;
+            }
+
+            if (m != null && IsInputCell(cell))
+            {
+                Rectangle box = InputBox(e.CellBounds);
+                bool current = dgvCash.CurrentCell == cell && dgvCash.ContainsFocus;
+                bool changed = CellChanged(row, m, e.ColumnIndex);
+                DrawBox(e.Graphics, box, changed ? ChangedBack : Color.White, current ? Primary : changed ? Color.FromArgb(240, 200, 120) : InputBorder, 4);
+                if (cell is DataGridViewComboBoxCell)
+                    DrawChevron(e.Graphics, box.Right, box.Top + box.Height / 2, current ? Primary : Muted);
+            }
+            e.Paint(e.CellBounds, DataGridViewPaintParts.ContentForeground | DataGridViewPaintParts.ErrorIcon);
+            e.Handled = true;
         }
 
         private void ArrangeLayout()
@@ -465,23 +705,23 @@ namespace ThirdPartyTool.Shift
             pnlMerchant.Location = new Point(label2.Left, 104);
             pnlMerchant.Width = pnlBLogicPOS7.Width;
 
-            lblCashTitle.Location = new Point(ContentLeft, 166);
+            lblCashTitle.Location = new Point(ContentLeft, 168);
             lnkAdd.Visible = NewEntryTypes().Count > 0;
-            lnkAdd.Location = new Point(ContentLeft + ContentWidth - lnkAdd.PreferredWidth, 166);
-            lblCashHint.SetBounds(ContentLeft, 188, ContentWidth, 18);
+            lnkAdd.Location = new Point(ContentLeft + ContentWidth - lnkAdd.PreferredWidth, 168);
+            lblCashHint.SetBounds(ContentLeft, 190, ContentWidth, 18);
 
-            int top = 214, bottom;
+            int top = 216, bottom;
             bool any = moves.Count > 0;
-            dgvCash.Visible = any;
+            pnlCashFrame.Visible = any;
             lblNoCash.Visible = !any;
             if (any)
             {
                 int visible = Math.Min(moves.Count, MaxVisibleRows);
-                dgvCash.SetBounds(ContentLeft, top, ContentWidth, RowHeight * (visible + 1) + 2);
+                pnlCashFrame.SetBounds(ContentLeft, top, ContentWidth, HeaderHeight + RowHeight * visible + 2);
                 int others = colTime.Width + colType.Width + colReason.Width + colAmount.Width + colRecipient.Width + colRemove.Width;
                 // The note takes what is left, leaving room for the scroll bar when not every row fits.
                 colComment.Width = Math.Max(60, ContentWidth - 2 - others - (moves.Count > MaxVisibleRows ? SystemInformation.VerticalScrollBarWidth : 0));
-                bottom = dgvCash.Bottom;
+                bottom = pnlCashFrame.Bottom;
             }
             else
             {
@@ -491,12 +731,12 @@ namespace ThirdPartyTool.Shift
 
             bool anyNew = moves.Any(m => m.IsNew);
             lblRecordedBy.Visible = anyNew;
-            cboRecordedBy.Visible = anyNew;
+            pickRecordedBy.Visible = anyNew;
             if (anyNew)
             {
-                cboRecordedBy.Location = new Point(ContentLeft + lblRecordedBy.PreferredWidth + 12, bottom + 14);
-                lblRecordedBy.Location = new Point(ContentLeft, cboRecordedBy.Top + (cboRecordedBy.Height - lblRecordedBy.PreferredHeight) / 2);
-                bottom = cboRecordedBy.Bottom;
+                pickRecordedBy.Location = new Point(ContentLeft + lblRecordedBy.PreferredWidth + 12, bottom + 14);
+                lblRecordedBy.Location = new Point(ContentLeft, pickRecordedBy.Top + (pickRecordedBy.Height - lblRecordedBy.PreferredHeight) / 2);
+                bottom = pickRecordedBy.Bottom;
             }
 
             btnOK.Location = new Point(ContentLeft + ContentWidth - btnOK.Width, bottom + 24);
@@ -574,17 +814,15 @@ namespace ThirdPartyTool.Shift
 
         private void DgvCash_EditingControlShowing(object sender, DataGridViewEditingControlShowingEventArgs e)
         {
-            if (e.Control is ComboBox combo)
+            // The editor fills the cell less its padding, i.e. the inside of the input box CellPainting draws (blue,
+            // as the current cell) around it: white, so box and editor read as one field.
+            e.CellStyle.BackColor = Color.White;
+            e.CellStyle.SelectionBackColor = Color.White;
+            e.CellStyle.Font = dgvCash.DefaultCellStyle.Font;
+            if (e.Control is TextBox text)
             {
-                combo.DropDownStyle = ComboBoxStyle.DropDownList;
-                combo.Font = dgvCash.DefaultCellStyle.Font;
-                // No reason picked yet: show none instead of the first one, which looks picked but is not.
-                if (dgvCash.CurrentCell != null && dgvCash.CurrentCell.Value == null)
-                    combo.BeginInvoke(new Action(() =>
-                    {
-                        if (!combo.IsDisposed && combo.SelectedIndex >= 0 && dgvCash.CurrentCell?.Value == null)
-                            combo.SelectedIndex = -1;
-                    }));
+                text.BorderStyle = BorderStyle.None;
+                text.BackColor = Color.White;
             }
         }
 
@@ -600,37 +838,26 @@ namespace ThirdPartyTool.Shift
             if (e.ColumnIndex == colType.Index)
             {
                 e.CellStyle.ForeColor = m.Type == 3 ? CashInText : CashOutText;
-                e.CellStyle.SelectionForeColor = e.CellStyle.ForeColor;
             }
             else if (row.Cells[e.ColumnIndex].ReadOnly && e.ColumnIndex != colReason.Index && e.ColumnIndex != colRemove.Index)
             {
                 e.CellStyle.ForeColor = LockedText;
-                e.CellStyle.SelectionForeColor = LockedText;
             }
 
-            if (m.IsNew)
+            // New entries are tinted green; a changed value of a saved entry is bold (its box is drawn yellow).
+            e.CellStyle.BackColor = m.IsNew ? NewBack : Color.White;
+            if (m.IsNew && e.ColumnIndex == colReason.Index && row.Cells[e.ColumnIndex].Value == null)
             {
-                e.CellStyle.BackColor = NewBack;
-                if (e.ColumnIndex == colReason.Index && row.Cells[e.ColumnIndex].Value == null)
-                {
-                    e.Value = "Pick a reason";
-                    e.CellStyle.ForeColor = Muted;
-                    e.CellStyle.SelectionForeColor = Muted;
-                    e.FormattingApplied = true;
-                }
-                return;
+                e.Value = "Pick a reason";
+                e.CellStyle.ForeColor = Muted;
+                e.FormattingApplied = true;
             }
-
-            ReadRow(row, m);
-            bool changed = (e.ColumnIndex == colAmount.Index && m.AmountChanged)
-                || (e.ColumnIndex == colReason.Index && m.ReasonChanged)
-                || (e.ColumnIndex == colComment.Index && m.CommentChanged)
-                || (e.ColumnIndex == colRecipient.Index && m.RecipientChanged);
-            if (changed)
+            else if (CellChanged(row, m, e.ColumnIndex))
             {
-                e.CellStyle.BackColor = ChangedBack;
                 e.CellStyle.Font = changedFont;
             }
+            e.CellStyle.SelectionBackColor = e.CellStyle.BackColor;
+            e.CellStyle.SelectionForeColor = e.CellStyle.ForeColor;
         }
 
         /// <summary>Copies the row's cells into its entry's New* values (and a new entry's type and time).</summary>
@@ -716,7 +943,7 @@ namespace ThirdPartyTool.Shift
             }
             if (moves.Any(m => m.IsNew) && RecordedByID == 0)
             {
-                cboRecordedBy.Focus();
+                pickRecordedBy.Focus();
                 return "Pick the employee the new entries are recorded under.";
             }
             return null;
@@ -754,6 +981,65 @@ namespace ThirdPartyTool.Shift
         {
             DialogResult = DialogResult.Cancel;
             this.Close();
+        }
+
+        /// <summary>
+        /// A drop-down drawn like the dialog's amount boxes (rounded, grey border, blue when focused): the picked text and
+        /// a chevron. A click, Space, F4 or Alt+Down raises <see cref="OpenChoices"/>; the form lists the choices.
+        /// </summary>
+        private sealed class PickerBox : Control
+        {
+            public event EventHandler OpenChoices;
+            private bool isPlaceholder;
+
+            public PickerBox()
+            {
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint
+                    | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+                TabStop = true;
+                Cursor = Cursors.Hand;
+                BackColor = Color.White;
+            }
+
+            /// <summary>The text is a prompt ("Pick an employee"), shown grey.</summary>
+            public bool IsPlaceholder
+            {
+                get { return isPlaceholder; }
+                set { isPlaceholder = value; Invalidate(); }
+            }
+
+            protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+            protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+            protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left)
+                    return;
+                Focus();
+                OpenChoices?.Invoke(this, EventArgs.Empty);
+            }
+
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                base.OnKeyDown(e);
+                if (e.KeyCode == Keys.Space || e.KeyCode == Keys.F4 || (e.Alt && e.KeyCode == Keys.Down))
+                {
+                    OpenChoices?.Invoke(this, EventArgs.Empty);
+                    e.Handled = true;
+                }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.Clear(Parent?.BackColor ?? Color.White);
+                Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+                DrawBox(e.Graphics, box, Color.White, Focused ? Primary : BoxBorder, 5);
+                TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(12, 0, Width - 40, Height), isPlaceholder ? Muted : Ink,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                DrawChevron(e.Graphics, Width - 8, Height / 2, Focused ? Primary : Muted);
+            }
         }
     }
 }
