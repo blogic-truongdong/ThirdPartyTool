@@ -6566,30 +6566,228 @@ if @batchTotal is not null
             }
         }
 
-        /// <summary>Update shift opening / closing amount, in one transaction with its audit row.</summary>
+        /// <summary>
+        /// Update shift opening / closing amount and the shift's cash in / cash out entries (DropPayout: amount, reason of
+        /// the same kind, note, recipient), in one transaction with its audit row. An entry that changed after the screen
+        /// loaded it stops the save, so nothing typed on the POS meanwhile is overwritten.
+        /// </summary>
         public async Task UpdateShift()
         {
             await Task.Run(() => RunTicketTransaction(AuditLog.ActionName("UpdateShift"), (sqlCommand, merchantDb) =>
             {
-                DataTable shift = Query(sqlCommand, $"select ShiftID, OpeningAmount, ClosingAmount, OpeningTime from Shift with (UPDLOCK, ROWLOCK) where ShiftID = '{requestModel.ShiftID}'");
+                Guid shiftGuid;
+                if (!Guid.TryParse(requestModel.ShiftID, out shiftGuid))
+                {
+                    ErrorMessage = "Shift not found.";
+                    return null;
+                }
+                DataTable shift = Query(sqlCommand, "select ShiftID, OpeningAmount, ClosingAmount, OpeningTime, ClosingTime, EmployeeStart, EmployeeEnd " +
+                    $"from Shift with (UPDLOCK, ROWLOCK) where ShiftID = '{shiftGuid}'");
                 if (shift.Rows.Count == 0)
                 {
                     ErrorMessage = "Shift not found.";
                     return null;
                 }
 
-                RunQueryUpdate(sqlCommand, $"update Shift set OpeningAmount = '{requestModel.OpeningAmount}', ClosingAmount = '{requestModel.ClosingAmount}' where ShiftID = '{requestModel.ShiftID}'");
-
                 DataRow before = shift.Rows[0];
+                decimal oldOpening = Utility.GetDecimalFromRow("OpeningAmount", before);
+                decimal oldClosing = Utility.GetDecimalFromRow("ClosingAmount", before);
+                List<string> changes = new List<string>();
+
+                if (oldOpening != requestModel.OpeningAmount || oldClosing != requestModel.ClosingAmount)
+                {
+                    RunQueryUpdate(sqlCommand, $"update Shift set OpeningAmount = '{requestModel.OpeningAmount}', ClosingAmount = '{requestModel.ClosingAmount}' where ShiftID = '{shiftGuid}'");
+                    changes.Add($"opening {Utility.ConvertDecimalToMoneyString(oldOpening)} -> {Utility.ConvertDecimalToMoneyString(requestModel.OpeningAmount)}, " +
+                        $"closing {Utility.ConvertDecimalToMoneyString(oldClosing)} -> {Utility.ConvertDecimalToMoneyString(requestModel.ClosingAmount)}");
+                }
+
+                List<object> cashBefore = new List<object>(), cashAfter = new List<object>();
+                foreach (CashMoveEdit m in (requestModel.CashMoveEdits ?? new List<CashMoveEdit>()).Where(x => x.Changed))
+                {
+                    string what = $"{CashMoveEdit.TypeName(m.Type)} {m.DateCreated:MM/dd hh:mm tt}";
+                    const string reload = " Nothing was saved; open the shift again.";
+
+                    if (m.IsNew)
+                    {
+                        string problem = InsertCashMove(sqlCommand, before, m, what);
+                        if (problem != null)
+                        {
+                            ErrorMessage = problem + " Nothing was saved.";
+                            return null;
+                        }
+                        cashBefore.Add(null);
+                        cashAfter.Add(new { m.DropPayoutID, m.Type, Amount = m.NewAmount, Reason = m.NewReason, PaidInOutDefineID = m.NewDefineID, Comment = m.NewComment, Recipient = m.NewRecipient, m.DateCreated, m.EmployeeID });
+                        changes.Add($"added {CashMoveEdit.TypeName(m.Type)} {m.DateCreated:MM/dd hh:mm tt} {m.NewReason} {Utility.ConvertDecimalToMoneyString(m.NewAmount)}");
+                        continue;
+                    }
+
+                    Guid id;
+                    if (!Guid.TryParse(m.DropPayoutID, out id))
+                    {
+                        ErrorMessage = $"{what}: entry not found." + reload;
+                        return null;
+                    }
+                    DataTable current = Query(sqlCommand, "select DropPayoutID, ShiftID, Type, Amount, Reason, PaidInOutDefineID, Comment, Recipient, DateCreated " +
+                        $"from DropPayout with (UPDLOCK, ROWLOCK) where DropPayoutID = '{id}'");
+                    if (current.Rows.Count != 1)
+                    {
+                        ErrorMessage = $"{what}: entry not found." + reload;
+                        return null;
+                    }
+
+                    DataRow r = current.Rows[0];
+                    bool unchanged = Guid.TryParse(Utility.GetStringFromRow("ShiftID", r), out Guid rowShift) && rowShift == shiftGuid
+                        && Convert.ToInt16(r["Type"]) == m.Type
+                        && Utility.GetDecimalFromRow("Amount", r) == m.OldAmount
+                        && Utility.GetStringFromRow("Reason", r) == (m.OldReason ?? "")
+                        && string.Equals(Utility.GetStringFromRow("PaidInOutDefineID", r), m.OldDefineID ?? "", StringComparison.OrdinalIgnoreCase)
+                        && Utility.GetStringFromRow("Comment", r) == (m.OldComment ?? "")
+                        && Utility.GetStringFromRow("Recipient", r) == (m.OldRecipient ?? "");
+                    if (!unchanged)
+                    {
+                        ErrorMessage = $"{what} was changed on the POS after you opened this shift." + reload;
+                        return null;
+                    }
+                    if (m.NewAmount <= 0)
+                    {
+                        ErrorMessage = $"{what}: the amount must be greater than $0.00." + reload;
+                        return null;
+                    }
+
+                    List<string> sets = new List<string>(), parts = new List<string>();
+                    List<SqlParameter> parameters = new List<SqlParameter>();
+                    if (m.AmountChanged)
+                    {
+                        sets.Add("Amount = @Amount");
+                        parameters.Add(new SqlParameter("@Amount", SqlDbType.Money) { Value = m.NewAmount });
+                        parts.Add($"amount {Utility.ConvertDecimalToMoneyString(m.OldAmount)} -> {Utility.ConvertDecimalToMoneyString(m.NewAmount)}");
+                    }
+                    if (m.ReasonChanged)
+                    {
+                        string problem = CheckCashReason(sqlCommand, m, what);
+                        if (problem != null)
+                        {
+                            ErrorMessage = problem + reload;
+                            return null;
+                        }
+                        sets.Add("Reason = @Reason");
+                        sets.Add("PaidInOutDefineID = @DefineID");
+                        parameters.Add(new SqlParameter("@Reason", SqlDbType.NVarChar, 200) { Value = m.NewReason });
+                        parameters.Add(new SqlParameter("@DefineID", SqlDbType.VarChar, 50) { Value = m.NewDefineID });
+                        parts.Add($"reason {m.OldReason} -> {m.NewReason}");
+                    }
+                    if (m.CommentChanged)
+                    {
+                        sets.Add("Comment = @Comment");
+                        parameters.Add(new SqlParameter("@Comment", SqlDbType.NVarChar, 200) { Value = m.NewComment ?? "" });
+                        parts.Add("note changed");
+                    }
+                    if (m.RecipientChanged && m.Type == 2)
+                    {
+                        sets.Add("Recipient = @Recipient");
+                        parameters.Add(new SqlParameter("@Recipient", SqlDbType.NVarChar, 50) { Value = m.NewRecipient ?? "" });
+                        parts.Add("recipient changed");
+                    }
+                    if (sets.Count == 0)
+                        continue;
+
+                    sqlCommand.Parameters.Clear();
+                    RunQueryUpdate(sqlCommand, $"update DropPayout set {string.Join(", ", sets)} where DropPayoutID = '{id}'", parameters.ToArray());
+                    sqlCommand.Parameters.Clear();
+
+                    cashBefore.Add(AuditLog.Pick(r, "DropPayoutID", "Type", "Amount", "Reason", "PaidInOutDefineID", "Comment", "Recipient", "DateCreated"));
+                    cashAfter.Add(new { m.DropPayoutID, m.Type, Amount = m.NewAmount, Reason = m.NewReason, PaidInOutDefineID = m.NewDefineID, Comment = m.NewComment, Recipient = m.NewRecipient });
+                    changes.Add($"{what}: {string.Join(", ", parts)}");
+                }
+
+                if (changes.Count == 0)
+                {
+                    ErrorMessage = "Nothing was changed.";
+                    return null;
+                }
+
                 return new TxResult
                 {
-                    Summary = $"Shift {requestModel.ShiftID} ({Utility.GetDateTimeFromRow("OpeningTime", before):MM/dd/yyyy HH:mm}): opening " +
-                        $"{Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("OpeningAmount", before))} -> {Utility.ConvertDecimalToMoneyString(requestModel.OpeningAmount)}, closing " +
-                        $"{Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("ClosingAmount", before))} -> {Utility.ConvertDecimalToMoneyString(requestModel.ClosingAmount)}",
-                    Before = AuditLog.Pick(before, "ShiftID", "OpeningAmount", "ClosingAmount"),
-                    After = new { requestModel.ShiftID, requestModel.OpeningAmount, requestModel.ClosingAmount },
+                    Summary = $"Shift {requestModel.ShiftID} ({Utility.GetDateTimeFromRow("OpeningTime", before):MM/dd/yyyy HH:mm}): " + string.Join("; ", changes),
+                    Before = new { Shift = AuditLog.Pick(before, "ShiftID", "OpeningAmount", "ClosingAmount"), CashInOut = cashBefore },
+                    After = new { Shift = new { requestModel.ShiftID, requestModel.OpeningAmount, requestModel.ClosingAmount }, CashInOut = cashAfter },
                 };
             }));
+        }
+
+        /// <summary>
+        /// Checks the entry's new reason is a PaidInOutDefine of its kind (Cash In: TransID 1, Cash Out: TransID 2) and
+        /// takes its ID / Description as saved; returns why not, or null.
+        /// </summary>
+        private static string CheckCashReason(SqlCommand cmd, CashMoveEdit m, string what)
+        {
+            int transID = CashMoveEdit.ReasonTransID(m.Type);
+            DataTable define = transID != 0 && Guid.TryParse(m.NewDefineID, out Guid defineID)
+                ? Query(cmd, $"select convert(varchar(36), ID) as ID, TransID, Description from PaidInOutDefine where ID = '{defineID}'")
+                : new DataTable();
+            if (define.Rows.Count != 1 || Convert.ToInt32(define.Rows[0]["TransID"]) != transID)
+                return $"{what}: pick a {CashMoveEdit.TypeName(m.Type)} reason.";
+            m.NewDefineID = Utility.GetStringFromRow("ID", define.Rows[0]).ToUpperInvariant();
+            m.NewReason = Utility.GetStringFromRow("Description", define.Rows[0]);
+            return null;
+        }
+
+        /// <summary>
+        /// Adds a cash in / cash out entry to the (locked) shift the way the POS saves one (MoneyFacade.DropMoney /
+        /// PayoutMoney): Type 3 / 2, reason text + PaidInOutDefineID, note, recipient for cash out only. It is timed
+        /// inside the shift and recorded under the employee picked on the screen. Returns why not, or null.
+        /// </summary>
+        private string InsertCashMove(SqlCommand cmd, DataRow shift, CashMoveEdit m, string what)
+        {
+            if (m.Type != 2 && m.Type != 3)
+                return $"{what}: only cash in or cash out can be added.";
+            if (m.NewAmount <= 0 || m.NewAmount > 999999.99m)
+                return $"{what}: the amount must be greater than $0.00.";
+
+            DateTime opened = Convert.ToDateTime(shift["OpeningTime"]); // full precision: an entry is never before it
+            DateTime? closed = shift["ClosingTime"] == DBNull.Value ? (DateTime?)null : Convert.ToDateTime(shift["ClosingTime"]);
+            DateTime openedMinute = opened.AddTicks(-(opened.Ticks % TimeSpan.TicksPerMinute));
+            if (m.DateCreated < openedMinute || m.DateCreated > (closed ?? DateTime.Now.AddMinutes(1)))
+                return $"{what}: the time must be within the shift ({opened:MM/dd/yy hh:mm tt} - {(closed.HasValue ? closed.Value.ToString("MM/dd/yy hh:mm tt") : "now")}).";
+            if (m.DateCreated < opened)
+                m.DateCreated = opened; // same minute as the opening: not before it
+
+            string problem = CheckCashReason(cmd, m, what);
+            if (problem != null)
+                return problem;
+
+            // The employee picked on the screen; without one, the employee who opened (or closed) the shift.
+            int start = shift["EmployeeStart"] == DBNull.Value ? 0 : Convert.ToInt32(shift["EmployeeStart"]);
+            int end = shift["EmployeeEnd"] == DBNull.Value ? 0 : Convert.ToInt32(shift["EmployeeEnd"]);
+            DataTable employee = Query(cmd, $"select top 1 EmployeeID from Employees where EmployeeID in ({m.EmployeeID}, {start}, {end}) and EmployeeID > 0 " +
+                $"order by case EmployeeID when {m.EmployeeID} then 0 when {start} then 1 else 2 end");
+            if (employee.Rows.Count == 0)
+                return $"{what}: pick the employee it is recorded under.";
+            m.EmployeeID = Convert.ToInt32(employee.Rows[0]["EmployeeID"]);
+
+            m.DropPayoutID = Guid.NewGuid().ToString().ToUpperInvariant();
+            m.NewComment = m.NewComment ?? "";
+            m.NewRecipient = m.Type == 2 ? (m.NewRecipient ?? "") : null;
+
+            cmd.Parameters.Clear();
+            RunQueryUpdate(cmd,
+                "insert into DropPayout (DropPayoutID, ShiftID, EmployeeID, Amount, Reason, Type, Recipient, Comment, DateCreated, PaidInOutDefineID) " +
+                "values (@ID, @ShiftID, @EmployeeID, @Amount, @Reason, @Type, @Recipient, @Comment, @DateCreated, @DefineID)",
+                new[]
+                {
+                    new SqlParameter("@ID", SqlDbType.VarChar, 50) { Value = m.DropPayoutID },
+                    new SqlParameter("@ShiftID", SqlDbType.VarChar, 50) { Value = Utility.GetStringFromRow("ShiftID", shift) },
+                    new SqlParameter("@EmployeeID", SqlDbType.Int) { Value = m.EmployeeID },
+                    new SqlParameter("@Amount", SqlDbType.Money) { Value = m.NewAmount },
+                    new SqlParameter("@Reason", SqlDbType.NVarChar, 200) { Value = m.NewReason },
+                    new SqlParameter("@Type", SqlDbType.SmallInt) { Value = m.Type },
+                    new SqlParameter("@Recipient", SqlDbType.NVarChar, 50) { Value = (object)m.NewRecipient ?? DBNull.Value },
+                    new SqlParameter("@Comment", SqlDbType.NVarChar, 200) { Value = m.NewComment },
+                    new SqlParameter("@DateCreated", SqlDbType.DateTime) { Value = m.DateCreated },
+                    new SqlParameter("@DefineID", SqlDbType.VarChar, 50) { Value = m.NewDefineID },
+                });
+            cmd.Parameters.Clear();
+            return null;
         }
 
         private void ReCalculateServiceChargesInSaleReceiptPaymentDetails()

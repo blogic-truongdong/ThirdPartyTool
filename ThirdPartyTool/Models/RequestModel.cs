@@ -16,10 +16,57 @@ namespace ThirdPartyTool.Models
         public string ShiftID { get; set; }
         public decimal OpeningAmount { get; set; }
         public decimal ClosingAmount { get; set; }
+        /// <summary>Cash in / cash out entries (DropPayout) of the shift that were changed on the Edit shift screen.</summary>
+        public List<CashMoveEdit> CashMoveEdits { get; set; } = new List<CashMoveEdit>();
         public RefundValues refundValues { get; set; } = new RefundValues();
         public ServiceChargeValues serviceChargesValues { get; set; } = new ServiceChargeValues();
         public List<ObjectValues> objectValues { get; set; } = new List<ObjectValues>();
         public SpecialItemValues specialItemValues { get; set; } = new SpecialItemValues();
+    }
+
+    /// <summary>
+    /// One cash in / cash out entry (dbo.DropPayout) as loaded and as edited, or a new one (IsNew) to insert.
+    /// Type and time of a saved entry never change: the POS
+    /// reports treat the types differently, and the shift reports go by ShiftID while the daily ones go by date.
+    /// The Old* values are checked again inside the save transaction, so an entry changed meanwhile is not overwritten.
+    /// </summary>
+    public class CashMoveEdit
+    {
+        /// <summary>An entry added on the screen (inserted on save); its Old* values are empty.</summary>
+        public bool IsNew { get; set; }
+        /// <summary>New entry: the employee it is recorded under (DropPayout.EmployeeID).</summary>
+        public int EmployeeID { get; set; }
+        public string DropPayoutID { get; set; }
+        public short Type { get; set; }
+        public DateTime DateCreated { get; set; }
+        public decimal OldAmount { get; set; }
+        public decimal NewAmount { get; set; }
+        public string OldReason { get; set; }
+        public string NewReason { get; set; }
+        public string OldDefineID { get; set; }
+        public string NewDefineID { get; set; }
+        public string OldComment { get; set; }
+        public string NewComment { get; set; }
+        public string OldRecipient { get; set; }
+        public string NewRecipient { get; set; }
+
+        public bool AmountChanged { get { return OldAmount != NewAmount; } }
+        public bool ReasonChanged { get { return !string.Equals(OldDefineID ?? "", NewDefineID ?? "", StringComparison.OrdinalIgnoreCase) || (OldReason ?? "") != (NewReason ?? ""); } }
+        public bool CommentChanged { get { return (OldComment ?? "") != (NewComment ?? ""); } }
+        public bool RecipientChanged { get { return (OldRecipient ?? "") != (NewRecipient ?? ""); } }
+        public bool Changed { get { return IsNew || AmountChanged || ReasonChanged || CommentChanged || RecipientChanged; } }
+
+        /// <summary>POS DropPayout.Type: 3 = Cash In (PaidInOutDefine.TransID 1), 2 = Cash Out (TransID 2), 1 = old Cash Drop.</summary>
+        public static string TypeName(short type)
+        {
+            return type == 3 ? "Cash In" : type == 2 ? "Cash Out" : type == 1 ? "Cash Drop" : "Type " + type;
+        }
+
+        /// <summary>The PaidInOutDefine.TransID whose reasons fit this type, or 0 when the reason cannot be changed.</summary>
+        public static int ReasonTransID(short type)
+        {
+            return type == 3 ? 1 : type == 2 ? 2 : 0;
+        }
     }
 
     /// <summary>An Open Price / Negative Price item added to a finished ticket.</summary>

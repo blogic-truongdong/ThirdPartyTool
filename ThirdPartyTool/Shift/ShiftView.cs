@@ -136,13 +136,42 @@ namespace ThirdPartyTool.Shift
                 updateShift.ShiftDescription = opened is DateTime
                     ? $"{workstation}  ·  Opened {(DateTime)opened:MM/dd/yyyy hh:mm tt}"
                     : workstation;
+
+                // Cash in / cash out of this shift (POS DropPayout) and the reasons that can be picked.
+                Guid shiftGuid;
+                if (Guid.TryParse(shiftID, out shiftGuid))
+                {
+                    DataTable cashMoves = Helper.ProcessQuery(true,
+                        "select DropPayoutID, Type, Amount, Reason, PaidInOutDefineID, Comment, Recipient, DateCreated " +
+                        $"from DropPayout where ShiftID = '{shiftGuid}' order by DateCreated", "DropPayout");
+                    DataTable reasons = Helper.ProcessQuery(true,
+                        "select convert(varchar(36), ID) as ID, TransID, Description from PaidInOutDefine order by TransID, Description", "PaidInOutDefine");
+                    // Who a new entry is recorded under: the shift's employee first (opened it, else closed it).
+                    DataTable employees = Helper.ProcessQuery(true,
+                        "select EmployeeID, ltrim(rtrim(isnull(EmployeeFirstName, '') + ' ' + isnull(EmployeeLastName, ''))) as EmployeeName " +
+                        "from Employees where EmployeeID > 0 order by EmployeeFirstName, EmployeeLastName", "Employees");
+                    DataTable shiftEmployee = Helper.ProcessQuery(true,
+                        $"select isnull(nullif(EmployeeStart, 0), isnull(EmployeeEnd, 0)) as EmployeeID from Shift where ShiftID = '{shiftGuid}'", "Shift");
+                    updateShift.SetEmployees(employees, shiftEmployee.Rows.Count > 0 ? Utility.GetIntFromObject(shiftEmployee.Rows[0]["EmployeeID"]) : 0);
+
+                    object closed = gridRow.Cells["ClosingTime"].Value;
+                    updateShift.SetCashMoves(cashMoves, reasons,
+                        opened is DateTime ? (DateTime)opened : DateTime.MinValue,
+                        closed is DateTime ? (DateTime?)closed : null);
+                }
+
                 if (BLogicMessageBox.ShowPopUpFormWithDIMBackground(updateShift, Helper.MainForm) == DialogResult.OK)
                 {
+                    var cashEdits = updateShift.ChangedCashMoves();
+                    if (updateShift.txtOpeningAmount.Value == openingAmount && updateShift.txtClosingAmount.Value == closingAmount && cashEdits.Count == 0)
+                        return; // nothing changed
+
                     ProcessForm processForm = new ProcessForm();
                     processForm.CurrentProcessName = ProcessNameEnum.UpdateShift;
                     processForm.requestModel.ShiftID = shiftID;
                     processForm.requestModel.OpeningAmount = updateShift.txtOpeningAmount.Value;
                     processForm.requestModel.ClosingAmount = updateShift.txtClosingAmount.Value;
+                    processForm.requestModel.CashMoveEdits = cashEdits;
                     BLogicMessageBox.ShowPopUpFormWithDIMBackground(processForm);
 
                     if (processForm.IsSuccess)
@@ -153,6 +182,13 @@ namespace ThirdPartyTool.Shift
                             drs[0]["OpeningAmount"] = updateShift.txtOpeningAmount.Value;
                             drs[0]["ClosingAmount"] = updateShift.txtClosingAmount.Value;
                         }
+                    }
+                    else
+                    {
+                        string message = string.IsNullOrWhiteSpace(processForm.ErrorMessage)
+                            ? "Saving the shift failed, nothing was changed."
+                            : processForm.ErrorMessage;
+                        BLogicMessageBox.ShowPopUpFormWithDIMBackground(new Dialog.ErrorDialogForm(message), Helper.MainForm);
                     }
                 }
             }
