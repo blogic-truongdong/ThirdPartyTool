@@ -15,6 +15,10 @@ namespace ThirdPartyTool
             // Newest first. Add new releases at the top.
             timeline.SetReleases(new[]
             {
+                new ReleaseNote("4.03", "",
+                    "Apply token charge (Receipt › Apply Token Charge): move a token recharge onto the open ticket whose card payment was voided; the ticket finishes when fully paid.",
+                    "Refund items: SVC fee, cash discount, service charges and settled card batches worked out like the POS.",
+                    "Edit shift: change or add the shift's cash in / cash out entries."),
                 new ReleaseNote("4.02", "12/02/2026",
                     "Close open tickets (Advanced › Close open tickets): close unpaid open tickets; tickets with a payment or card charge stay open.",
                     "Option to close dine-in tickets too and release their tables."),
@@ -56,11 +60,16 @@ namespace ThirdPartyTool
         private const int PadLeft = 24, PadTop = 24, PadRight = 24, PadBottom = 24;
         private const int DotX = PadLeft + 6;          // center of the timeline dot
         private const int TextX = PadLeft + 32;        // left edge of the entry text
-        private const int TitleHeight = 24, ItemGap = 6, EntryGap = 28, MaxTextWidth = 640;
+        private const int TitleHeight = 24, ItemGap = 6, EntryGap = 28, CollapsedGap = 18, MaxTextWidth = 640;
 
         private const TextFormatFlags ItemFlags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.Top;
 
         private IList<ReleaseNote> releases = new ReleaseNote[0];
+        // Only the latest release is open; older ones show their title and open on click.
+        private bool[] expanded = new bool[0];
+        // Clickable title rows of the older releases, in content coordinates (filled while painting).
+        private readonly List<KeyValuePair<int, Rectangle>> toggleRows = new List<KeyValuePair<int, Rectangle>>();
+        private int hoverRow = -1;
 
         public ReleaseTimeline()
         {
@@ -70,6 +79,56 @@ namespace ThirdPartyTool
         public void SetReleases(IList<ReleaseNote> notes)
         {
             releases = notes ?? new ReleaseNote[0];
+            expanded = new bool[releases.Count];
+            if (expanded.Length > 0)
+                expanded[0] = true;
+            UpdateScrollSize();
+            Invalidate();
+        }
+
+        private bool IsOpen(int i)
+        {
+            return i < expanded.Length && expanded[i];
+        }
+
+        private int RowAt(Point client)
+        {
+            Point p = new Point(client.X - AutoScrollPosition.X, client.Y - AutoScrollPosition.Y);
+            foreach (KeyValuePair<int, Rectangle> row in toggleRows)
+                if (row.Value.Contains(p))
+                    return row.Key;
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int row = RowAt(e.Location);
+            Cursor = row >= 0 ? Cursors.Hand : Cursors.Default;
+            if (row != hoverRow)
+            {
+                hoverRow = row;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (hoverRow >= 0)
+            {
+                hoverRow = -1;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            int row = RowAt(e.Location);
+            if (e.Button != MouseButtons.Left || row < 0)
+                return;
+            expanded[row] = !expanded[row];
             UpdateScrollSize();
             Invalidate();
         }
@@ -108,14 +167,22 @@ namespace ThirdPartyTool
             {
                 int y = PadTop;
                 int width = TextWidth - 14;
-                foreach (ReleaseNote note in releases)
+                int gap = 0;
+                for (int i = 0; i < releases.Count; i++)
                 {
+                    if (!IsOpen(i))
+                    {
+                        y += TitleHeight + CollapsedGap;
+                        gap = CollapsedGap;
+                        continue;
+                    }
                     y += TitleHeight + 8;
-                    foreach (string item in note.Items)
+                    foreach (string item in releases[i].Items)
                         y += ItemHeight(g, item, width) + ItemGap;
                     y += EntryGap;
+                    gap = EntryGap;
                 }
-                AutoScrollMinSize = new Size(0, y - EntryGap + PadBottom);
+                AutoScrollMinSize = new Size(0, y - gap + PadBottom);
             }
         }
 
@@ -128,6 +195,7 @@ namespace ThirdPartyTool
             int width = TextWidth;
             int y = PadTop;
             List<int> dotYs = new List<int>();
+            toggleRows.Clear();
 
             for (int i = 0; i < releases.Count; i++)
             {
@@ -155,7 +223,30 @@ namespace ThirdPartyTool
                 }
 
                 if (!string.IsNullOrEmpty(note.Date))
-                    TextRenderer.DrawText(g, note.Date, DateFont, new Rectangle(x, titleTop, 200, TitleHeight), MutedColor, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                {
+                    Size dateSize = TextRenderer.MeasureText(g, note.Date, DateFont);
+                    TextRenderer.DrawText(g, note.Date, DateFont, new Rectangle(x, titleTop, dateSize.Width, TitleHeight), MutedColor, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    x += dateSize.Width + 8;
+                }
+
+                bool open = IsOpen(i);
+                if (!latest)
+                {
+                    // Older release: "▸ N changes" (closed) or "▾ Hide" (open); the whole title row toggles it.
+                    string hint = open ? "Hide" : note.Items.Length + (note.Items.Length == 1 ? " change" : " changes");
+                    Size hintSize = TextRenderer.MeasureText(g, hint, DateFont);
+                    Color hintColor = hoverRow == i ? Primary : MutedColor;
+                    DrawChevron(g, x + 5, titleTop + TitleHeight / 2, open, hintColor);
+                    TextRenderer.DrawText(g, hint, DateFont, new Rectangle(x + 14, titleTop, hintSize.Width, TitleHeight), hintColor, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    int right = x + 14 + hintSize.Width;
+                    toggleRows.Add(new KeyValuePair<int, Rectangle>(i, new Rectangle(DotX - 8, titleTop - 2, right - (DotX - 8) + 4, TitleHeight + 4)));
+                }
+
+                if (!open)
+                {
+                    y = titleTop + TitleHeight + CollapsedGap;
+                    continue;
+                }
 
                 y = titleTop + TitleHeight + 8;
                 foreach (string item in note.Items)
@@ -182,6 +273,18 @@ namespace ThirdPartyTool
                 using (Pen ring = new Pen(i == 0 ? Primary : Color.FromArgb(189, 189, 189), 2))
                     g.DrawEllipse(ring, dot);
             }
+        }
+
+        private static void DrawChevron(Graphics g, int cx, int cy, bool down, Color color)
+        {
+            Point[] points = down
+                ? new[] { new Point(cx - 4, cy - 2), new Point(cx, cy + 2), new Point(cx + 4, cy - 2) }
+                : new[] { new Point(cx - 2, cy - 4), new Point(cx + 2, cy), new Point(cx - 2, cy + 4) };
+            SmoothingMode old = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen pen = new Pen(color, 1.6f))
+                g.DrawLines(pen, points);
+            g.SmoothingMode = old;
         }
 
         private static GraphicsPath RoundedRect(Rectangle r, int radius)
