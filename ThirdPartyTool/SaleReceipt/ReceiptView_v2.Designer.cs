@@ -55,6 +55,7 @@
             this.btnShowAddSpecialItem = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowFinishTicket = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowUpdateServiceCharges = new ThirdPartyTool.CustomControl.BLabel_Rounded();
+            this.btnShowApplyTokenCharge = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowAddTipForPaymentDetail = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowAddTipBySaleToken = new ThirdPartyTool.CustomControl.BLabel_Rounded();
             this.btnShowPartialRefundTicket = new ThirdPartyTool.CustomControl.BLabel_Rounded();
@@ -329,6 +330,7 @@
             this.tlpOption.Controls.Add(this.btnShowAddTipForPaymentDetail, 0, 2);
             this.tlpOption.Controls.Add(this.btnShowAddTipBySaleToken, 1, 2);
             this.tlpOption.Controls.Add(this.btnShowUpdateServiceCharges, 0, 3);
+            this.tlpOption.Controls.Add(this.btnShowApplyTokenCharge, 1, 3);
             this.tlpOption.Controls.Add(this.lblSectionItems, 0, 4);
             this.tlpOption.Controls.Add(this.btnShowPartialRefundTicket, 0, 5);
             this.tlpOption.Controls.Add(this.btnShowAddSpecialItem, 1, 5);
@@ -505,6 +507,26 @@
             this.btnShowUpdateServiceCharges.Text = "Update Service Charges";
             this.btnShowUpdateServiceCharges.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
             this.btnShowUpdateServiceCharges.TextColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
+            //
+            // btnShowApplyTokenCharge
+            //
+            this.btnShowApplyTokenCharge.BackColor = System.Drawing.Color.White;
+            this.btnShowApplyTokenCharge.BackgroundColor = System.Drawing.Color.White;
+            this.btnShowApplyTokenCharge.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
+            this.btnShowApplyTokenCharge.BorderRadius = 6;
+            this.btnShowApplyTokenCharge.BorderSize = 1;
+            this.btnShowApplyTokenCharge.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowApplyTokenCharge.Dock = System.Windows.Forms.DockStyle.Fill;
+            this.btnShowApplyTokenCharge.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
+            this.btnShowApplyTokenCharge.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
+            this.btnShowApplyTokenCharge.Location = new System.Drawing.Point(314, 186);
+            this.btnShowApplyTokenCharge.Margin = new System.Windows.Forms.Padding(6, 0, 0, 12);
+            this.btnShowApplyTokenCharge.Name = "btnShowApplyTokenCharge";
+            this.btnShowApplyTokenCharge.Size = new System.Drawing.Size(303, 44);
+            this.btnShowApplyTokenCharge.TabIndex = 5;
+            this.btnShowApplyTokenCharge.Text = "Apply Token Charge";
+            this.btnShowApplyTokenCharge.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+            this.btnShowApplyTokenCharge.TextColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
             //
             // lblSectionItems
             //
@@ -1513,6 +1535,7 @@
         private CustomControl.BLabel_Rounded btnShowAddTipForPaymentDetail;
         private CustomControl.BLabel_Rounded btnShowAddTipBySaleToken;
         private CustomControl.BLabel_Rounded btnShowUpdateServiceCharges;
+        private CustomControl.BLabel_Rounded btnShowApplyTokenCharge;
         private CustomControl.BLabel_Rounded btnShowFinishTicket;
         private System.Windows.Forms.Panel pnlFinishTicket;
         private System.Windows.Forms.Panel panel2;

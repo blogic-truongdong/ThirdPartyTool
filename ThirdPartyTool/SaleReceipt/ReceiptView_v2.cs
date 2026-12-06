@@ -52,6 +52,7 @@ namespace ThirdPartyTool.SaleReceipt
             btnShowFinishTicket.Click += BtnShow_Click;
             btnShowAddSpecialItem.Click += BtnShow_Click;
             btnShowRestoreVoidedTicket.Click += BtnShow_Click;
+            btnShowApplyTokenCharge.Click += BtnShow_Click;
 
             btnProcessCloseTicket.Click += BtnProcessCloseTicket_Click;
             btnProcessVoidTicket.Click += BtnProcessVoidTicket_Click;
@@ -102,6 +103,7 @@ namespace ThirdPartyTool.SaleReceipt
                 { btnShowAddTipForPaymentDetail, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets" } },
                 { btnShowAddTipBySaleToken, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets" } },
                 { btnShowUpdateServiceCharges, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets with a single payment" } },
+                { btnShowApplyTokenCharge, new ActionRule { Statuses = new[] { "OPER" }, Requirement = "OPEN tickets whose voided card payment was charged again by token" } },
                 { btnShowPartialRefundTicket, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets" } },
                 { btnShowAddSpecialItem, new ActionRule { Statuses = new[] { "FIN", "VOID" }, Requirement = "FINISHED or VOIDED tickets" } },
                 { btnShowFinishTicket, new ActionRule { Statuses = new[] { "OPER" }, Requirement = "OPEN tickets" } },
@@ -609,6 +611,25 @@ namespace ThirdPartyTool.SaleReceipt
                         informationDialogForm.ShowDialog();
                         txtSearch.Text = MainSaleReceiptNumber;
                         BtnSearch_Click(sender, e);
+                    }
+                }
+                else if (control.Name == btnShowApplyTokenCharge.Name)
+                {
+                    if (TransactionStatusID != "OPER")
+                    {
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"A token charge can only be applied to an OPEN ticket that still owes money.");
+                        informationDialogForm.ShowDialog();
+                        return;
+                    }
+
+                    ApplyTokenChargeForm applyForm = new ApplyTokenChargeForm();
+                    applyForm.TicketID = MainSaleReceiptID;
+                    applyForm.TicketNumber = MainSaleReceiptNumber;
+                    if (BLogicMessageBox.ShowPopUpFormWithDIMBackground(applyForm, Helper.MainForm) == DialogResult.OK)
+                    {
+                        InformationDialogForm informationDialogForm = new InformationDialogForm($"Token charge applied to ticket #{MainSaleReceiptNumber}. Refresh now.");
+                        informationDialogForm.ShowDialog();
+                        ReloadCurrentReceipt();
                     }
                 }
                 else if (control.Name == btnShowFinishTicket.Name)
