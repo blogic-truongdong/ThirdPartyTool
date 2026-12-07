@@ -3537,9 +3537,9 @@ namespace ThirdPartyTool
                             ExecuteLogged(sqlCommand, $"update {merchantDb}.dbo.TransactionDetail set {set} where ID = @id", p.ToArray());
 
                             // Paid with several cards, each card row repeats the ticket's totals and service charges: they
-                            // follow on the others too, where they still repeat the chosen card's. Their amounts, card fee
-                            // and batch are theirs and stay.
-                            if (fees != null && fees.Multi)
+                            // follow on the others too, where they still repeat the chosen card's, as the POS refund leaves
+                            // them (with or without fees). Their amounts, card fee and batch are theirs and stay. Return /
+                            // VoidSale rows of earlier refunds are left alone. With one card nothing matches.
                             {
                                 Dictionary<string, decimal> ticketWide = new Dictionary<string, decimal>();
                                 Action<string, decimal> wide = (column, value) =>
@@ -3549,7 +3549,7 @@ namespace ThirdPartyTool
                                 wide("SubTotal", Utility.GetDecimalFromRow("SubTotal", sale) - (charged[0] - charged[1]));
                                 wide("TaxAmount", Utility.GetDecimalFromRow("TaxAmount", sale) - taxDrop);
                                 wide("TotalAmount", Utility.GetDecimalFromRow("TotalAmount", sale) - ticketDrop);
-                                if (fees.HasCharges)
+                                if (fees != null && fees.HasCharges)
                                 {
                                     wide("ServiceCharge", fees.Charges.Total);
                                     wide("PartyServiceFeeAmount", fees.Charges.Party);
@@ -3568,7 +3568,7 @@ namespace ThirdPartyTool
                                     }
                                     ExecuteLogged(sqlCommand, $"update t set {string.Join(", ", ticketWide.Keys.Select(c => $"[{c}] = @n_{c}"))} " +
                                         $"from {merchantDb}.dbo.TransactionDetail t join SaleReceiptPaymentDetails p on p.CreditCardTransactionID = t.ID " +
-                                        $"where p.SaleReceiptID = @rid and t.ID <> @sid and {match}", op.ToArray());
+                                        $"where p.SaleReceiptID = @rid and t.ID <> @sid and ISNULL(t.TranType, '') not in ('Return', 'VoidSale') and {match}", op.ToArray());
                                 }
                             }
 
