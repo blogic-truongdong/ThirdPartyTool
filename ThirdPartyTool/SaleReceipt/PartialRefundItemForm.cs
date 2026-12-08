@@ -39,12 +39,31 @@ namespace ThirdPartyTool.SaleReceipt
                 Visible = false,
             };
             flpBreakdown.Controls.Add(lblTotalRefundItem_Fees);
+
+            // Shown only for a ticket with an SVC fee on a card: ticked = the SVC fee on the items goes back too (as the POS
+            // does); unticked = only price and tax go back, the SVC fee stays on the ticket.
+            chkRefundSvcFee = new CheckBox
+            {
+                AutoSize = true,
+                Checked = true,
+                Cursor = Cursors.Hand,
+                Font = lblTotalRefundItem_Tax.Font,
+                ForeColor = Color.FromArgb(66, 66, 66),
+                Location = new Point(24, 88),
+                Text = "Also refund the SVC fee",
+                Visible = false,
+            };
+            chkRefundSvcFee.CheckedChanged += (s, e) => UpdateSummary();
+            panel3.Controls.Add(chkRefundSvcFee);
             previewTimer.Tick += PreviewTimer_Tick;
             FormClosed += (s, e) => { previewTimer.Stop(); previewTimer.Dispose(); previewer?.Dispose(); };
         }
 
         /// <summary>SVC fee / service charges that go back with the items (from the preview).</summary>
         private readonly Label lblTotalRefundItem_Fees;
+        /// <summary>Unticked: a card refund gives back only price and tax, the SVC fee is kept.</summary>
+        private readonly CheckBox chkRefundSvcFee;
+        private bool KeepSvcFee => chkRefundSvcFee.Visible && !chkRefundSvcFee.Checked;
         private readonly ToolTip previewTip = new ToolTip();
         /// <summary>Waits for the clicks to settle before the refund is worked out against the database.</summary>
         private readonly Timer previewTimer = new Timer { Interval = 300 };
@@ -199,6 +218,7 @@ namespace ThirdPartyTool.SaleReceipt
         {
             RequestModel requestModel = new RequestModel();
             requestModel.SaleReceiptID = MainSaleReceiptID;
+            requestModel.KeepSvcFee = KeepSvcFee;
             requestModel.SaleReceiptPaymentDetailID = ticketPayments?.Rows.Count == 1
                 ? Utility.GetStringFromRow("SaleReceiptPaymentDetailID", ticketPayments.Rows[0])
                 : MainSaleReceiptPaymentDetailID;
@@ -302,6 +322,14 @@ namespace ThirdPartyTool.SaleReceipt
                 }
 
                 ticketPayments = dtSaleReceiptPaymentDetails;
+                // The SVC fee choice only matters for a card payment that carries one.
+                bool cardSvcFee = false;
+                foreach (DataRow payment in dtSaleReceiptPaymentDetails.Rows)
+                    if (Utility.GetIntFromRow("PaymentMethodID", payment) == 2 && dtSaleReceiptPaymentDetails.Columns.Contains("SVCFeeAmount")
+                        && Utility.GetDecimalFromRow("SVCFeeAmount", payment) != 0)
+                        cardSvcFee = true;
+                chkRefundSvcFee.Visible = cardSvcFee;
+                panel3.Height = cardSvcFee ? 120 : 96;
                 pnlRefundItemContainer.Controls.Clear();
                 compDetailIDs.Clear();
 
@@ -469,7 +497,9 @@ namespace ThirdPartyTool.SaleReceipt
                     foreach (string column in new[] { "SVCFeeAmount", "CashDiscountAmount", "PaidServiceFee" })
                         if (dtSaleReceiptPaymentDetails.Columns.Contains(column) && Utility.GetDecimalFromRow(column, payment) != 0)
                             hasFees = true;
-                string feeNote = hasFees ? Environment.NewLine + "The SVC fee / cash discount / service charges on the ticket are worked out again the way the POS does." : "";
+                string feeNote = requestModel.KeepSvcFee
+                    ? Environment.NewLine + "The SVC fee is NOT refunded: only price and tax go back to the card, the SVC fee stays on the ticket."
+                    : hasFees ? Environment.NewLine + "The SVC fee / cash discount / service charges on the ticket are worked out again the way the POS does." : "";
                 if (IsCardBatchSettled(dtSaleReceiptPaymentDetails, requestModel.SaleReceiptPaymentDetailID))
                     feeNote += Environment.NewLine + "The card batch of this payment is already settled: the card transaction and the batch totals in Merchant " +
                         "go down too. Make sure the money was given back on the host / PAX.";

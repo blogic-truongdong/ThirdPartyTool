@@ -18,6 +18,7 @@ namespace ThirdPartyTool
                 new ReleaseNote("4.03", "",
                     "Apply token charge (Receipt › Apply Token Charge): move a token recharge onto the open ticket whose card payment was voided; the ticket finishes when fully paid.",
                     "Refund items: SVC fee, cash discount, service charges and settled card batches worked out like the POS.",
+                    "Refund items on a card: untick \"Also refund the SVC fee\" to give back only price and tax.",
                     "Edit shift: change or add the shift's cash in / cash out entries."),
                 new ReleaseNote("4.02", "12/02/2026",
                     "Close open tickets (Advanced › Close open tickets): close unpaid open tickets; tickets with a payment or card charge stay open.",

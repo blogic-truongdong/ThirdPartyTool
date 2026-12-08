@@ -11,6 +11,8 @@ namespace ThirdPartyTool.Models
         public bool IsSelectedItem { get; set; }
         public decimal TaxAmount { get; set; }
         public decimal TotalAmount { get; set; }
+        /// <summary>Refund items on a card: the SVC fee is not given back (only price and tax); it stays on the ticket as saved.</summary>
+        public bool KeepSvcFee { get; set; }
         public DateTime StartDate { get; set; }
         public DateTime EndDate { get; set; }
         public string ShiftID { get; set; }
