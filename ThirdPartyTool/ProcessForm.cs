@@ -3640,8 +3640,9 @@ namespace ThirdPartyTool
                             else
                             {
                                 decimal[] again = fees.Rules.For(Utility.GetDecimalFromRow("TotalAmount", after.Receipt), Utility.GetDecimalFromRow("TaxAmount", after.Receipt));
-                                expect("Ticket SVC fee = POS formula", RowValue(after.Receipt, "SVCFeeAmount"), again[0]);
-                                expect("Ticket cash discount = POS formula", RowValue(after.Receipt, "CashDiscountAmount"), again[2]);
+                                // (Plus what an earlier refund kept of the SVC fee, which stays.)
+                                expect("Ticket SVC fee = POS formula", RowValue(after.Receipt, "SVCFeeAmount"), again[0] + fees.KeptSvc);
+                                expect("Ticket cash discount = POS formula", RowValue(after.Receipt, "CashDiscountAmount"), again[2] + fees.KeptCd);
                             }
                             if (fees.HasCharges && after.Receipt.Table.Columns.Contains("ServiceChargeTaxCodeID")
                                 && (Utility.GetStringFromRow("ServiceChargeTaxCodeID", after.Receipt) ?? "").Trim() != fees.Charges.TaxCodeID)
@@ -3714,7 +3715,8 @@ namespace ThirdPartyTool
                             (taxFix != 0 ? $"; tax of the kept lines rounded again like the POS: {taxFix:+0.00;-0.00}" : "") +
                             (fees != null ? $"; ticket {Utility.ConvertDecimalToMoneyString(fees.TotalOld)} -> {Utility.ConvertDecimalToMoneyString(fees.TotalNew)}" : "") +
                             (fees != null && fees.KeepSvcFee ? $"; SVC fee not refunded, kept at {Utility.ConvertDecimalToMoneyString(fees.SvcOld)}" :
-                            fees != null && fees.HasCardFees ? $"; SVC fee {Utility.ConvertDecimalToMoneyString(fees.SvcOld)} -> {Utility.ConvertDecimalToMoneyString(fees.SvcNew)}, " +
+                            fees != null && fees.HasCardFees ? $"; SVC fee {Utility.ConvertDecimalToMoneyString(fees.SvcOld)} -> {Utility.ConvertDecimalToMoneyString(fees.SvcNew)}" +
+                                (fees.KeptSvc != 0 ? $" (still keeps {Utility.ConvertDecimalToMoneyString(fees.KeptSvc)} not refunded before)" : "") + ", " +
                                 $"cash discount {Utility.ConvertDecimalToMoneyString(fees.CdOld)} -> {Utility.ConvertDecimalToMoneyString(fees.CdNew)}" : "") +
                             (fees != null && fees.HasCharges ? $"; service charges now {Utility.ConvertDecimalToMoneyString(fees.Charges.Total)} + tax {Utility.ConvertDecimalToMoneyString(fees.Charges.Tax)}" : "") +
                             (newHostFee.HasValue ? $"; card merchant fee set by the web host {Utility.ConvertDecimalToMoneyString(Utility.GetDecimalFromRow("MerchantFee", sale))} -> " +
@@ -4474,6 +4476,8 @@ INNER JOIN FinalSaleReceiptDetails fsd ON srd.SaleReceiptDetailID = fsd.SaleRece
             public bool IsCash, IsCard, HasCardFees, HasCharges;
             /// <summary>Card refund without the SVC fee: the SVC fee / cash discount columns stay as saved (Svc*New = saved).</summary>
             public bool KeepSvcFee;
+            /// <summary>SVC fee / cash discount kept by an earlier refund: they stay on top of the formula (0 otherwise).</summary>
+            public decimal KeptSvc, KeptCd;
             public DataRow Receipt, Payment;
             public decimal TotalOld, TaxOld, TotalNew, TaxNew;
             public decimal SvcOld, CdOld, SvcNew, SvcTaxNew, CdNew, CdTaxNew;
@@ -4919,28 +4923,40 @@ INNER JOIN FinalSaleReceiptDetails fsd ON srd.SaleReceiptDetailID = fsd.SaleRece
             decimal svcSaved = RowValue(receipt, "SVCFeeAmount"), svcTaxSaved = RowValue(receipt, "SVCFeeTaxAmount");
             decimal slack = multi ? 0.01m * (others.Count + 1) : 0;
             Action<string, decimal, decimal> near = (name, saved, formula) => { if (Math.Abs(saved - formula) > slack) off.Add($"{name} {saved:0.00##} (formula {formula:0.00##})"); };
+            // An earlier refund of this tool that kept the SVC fee (on a card) leaves the saved fees above the formula by what
+            // it kept. Refunding with the SVC fee now gives back only the SVC fee of these items (what the formula takes off):
+            // the part kept before stays kept. Only for a ticket the audit log shows such a refund on; anything else off the
+            // formula still stops.
+            decimal[] kept = new decimal[4];
+            if (!keepSvc && hasCardFees && before.IsCard && svcSaved - now[0] > slack && KeptSvcFeeBefore(cmd, receipt["SaleReceiptID"]))
+            {
+                decimal cdTaxSaved = RowValue(receipt, "CashDiscountTaxAmount");
+                kept = new[] { svcSaved - now[0], svcTaxSaved - now[1], RowValue(receipt, "CashDiscountAmount") - now[2], cdTaxSaved == 0 ? 0 : cdTaxSaved - now[3] };
+                if (kept.Any(k => k < 0))
+                    kept = new decimal[4];
+            }
             // SVC fee kept: it is left exactly as saved, so it is checked against the payments, not the formula (an earlier
             // refund that kept it leaves it above the formula for what is left).
             if (!keepSvc)
             {
-                near("ticket SVC fee", svcSaved, now[0]);
-                near("ticket SVC fee tax", svcTaxSaved, now[1]);
+                near("ticket SVC fee", svcSaved, now[0] + kept[0]);
+                near("ticket SVC fee tax", svcTaxSaved, now[1] + kept[1]);
             }
             if (!multi && !keepSvc)
-                same("ticket cash discount", RowValue(receipt, "CashDiscountAmount"), now[2]);
+                same("ticket cash discount", RowValue(receipt, "CashDiscountAmount"), now[2] + kept[2]);
             // A ticket paid by card is saved with no cash discount tax (the card payment carries none), even when the SVC fee
             // is taxed and the formula gives one: keep it at 0 then, as it was saved.
             bool anyCard = !isCash || others.Any(r => RowValue(r, "CashDiscountAmount") == 0 && RowValue(r, "SVCFeeAmount") != 0);
             bool cdTaxZero = anyCard && now[3] != 0 && RowValue(receipt, "CashDiscountTaxAmount") == 0;
             if (!multi && !keepSvc)
-                same("ticket cash discount tax", RowValue(receipt, "CashDiscountTaxAmount"), cdTaxZero ? 0 : now[3]);
+                same("ticket cash discount tax", RowValue(receipt, "CashDiscountTaxAmount"), cdTaxZero ? 0 : now[3] + kept[3]);
             same("ticket SVC fee paid", RowValue(receipt, "SVCFeePaidAmount"), svcSaved);
             same("ticket paid", RowValue(receipt, "PaidAmount"), total);
             if (!multi)
             {
                 same("ticket cash discount paid", RowValue(receipt, "CashDiscountPaidAmount"), isCash && now[2] > 0 ? now[2] : 0);
-                same("payment SVC fee", RowValue(payment, "SVCFeeAmount"), keepSvc ? svcSaved : now[0]);
-                same("payment SVC fee tax", RowValue(payment, "SVCFeeTaxAmount"), keepSvc ? svcTaxSaved : now[1]);
+                same("payment SVC fee", RowValue(payment, "SVCFeeAmount"), keepSvc ? svcSaved : now[0] + kept[0]);
+                same("payment SVC fee tax", RowValue(payment, "SVCFeeTaxAmount"), keepSvc ? svcTaxSaved : now[1] + kept[1]);
                 same("payment cash discount", RowValue(payment, "CashDiscountAmount"), isCash ? now[2] : 0);
                 same("payment cash discount tax", RowValue(payment, "CashDiscountTaxAmount"), isCash ? now[3] : 0);
                 same("payment amount", Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn"), total);
@@ -5067,6 +5083,10 @@ INNER JOIN FinalSaleReceiptDetails fsd ON srd.SaleReceiptDetailID = fsd.SaleRece
             decimal[] after = keepSvc
                 ? new[] { svcSaved, svcTaxSaved, RowValue(receipt, "CashDiscountAmount"), RowValue(receipt, "CashDiscountTaxAmount") }
                 : rules.For(totalNew, taxNew);
+            // What an earlier refund kept stays on top of the formula (0 otherwise).
+            if (!keepSvc)
+                for (int i = 0; i < 4; i++)
+                    after[i] += kept[i];
             // (A refund larger than the payment is stopped by the caller, with that reason.)
             bool paymentCovers = Utility.GetDecimalFromRow("AmountTendered", payment) - RowValue(payment, "AmountReturn") - (total - totalNew) >= 0;
             if (multi && paymentCovers && (after[0] - otherSum("SVCFeeAmount") < 0 || after[1] - otherSum("SVCFeeTaxAmount") < 0))
@@ -5087,7 +5107,9 @@ INNER JOIN FinalSaleReceiptDetails fsd ON srd.SaleReceiptDetailID = fsd.SaleRece
                 TotalNew = totalNew,
                 TaxNew = taxNew,
                 SvcOld = svcSaved,
-                CdOld = keepSvc ? after[2] : now[2],
+                CdOld = keepSvc ? after[2] : now[2] + kept[2],
+                KeptSvc = kept[0],
+                KeptCd = kept[2],
                 SvcNew = after[0],
                 SvcTaxNew = after[1],
                 CdNew = after[2],
@@ -5199,6 +5221,18 @@ INNER JOIN FinalSaleReceiptDetails fsd ON srd.SaleReceiptDetailID = fsd.SaleRece
             {
                 return null;
             }
+        }
+
+        /// <summary>True when the audit log shows an earlier "Refund items" of this ticket that kept the SVC fee.</summary>
+        private static bool KeptSvcFeeBefore(SqlCommand cmd, object saleReceiptID)
+        {
+            cmd.Parameters.Clear();
+            cmd.CommandText = $"if object_id('dbo.{AuditLog.TableName}', 'U') is not null select count(*) from dbo.{AuditLog.TableName} " +
+                "where SaleReceiptID = @id and Action = 'Refund items' and Summary like '%SVC fee not refunded%' else select 0";
+            cmd.Parameters.AddWithValue("@id", Convert.ToString(saleReceiptID));
+            int found = Convert.ToInt32(cmd.ExecuteScalar());
+            cmd.Parameters.Clear();
+            return found > 0;
         }
 
         private static string ConfigText(SqlCommand cmd, string name)
