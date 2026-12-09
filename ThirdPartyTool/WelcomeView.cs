@@ -15,7 +15,7 @@ namespace ThirdPartyTool
             // Newest first. Add new releases at the top.
             timeline.SetReleases(new[]
             {
-                new ReleaseNote("4.03", "",
+                new ReleaseNote("4.03", "12/09/2026",
                     "Apply token charge (Receipt › Apply Token Charge): move a token recharge onto the open ticket whose card payment was voided; the ticket finishes when fully paid.",
                     "Refund items: SVC fee, cash discount, service charges and settled card batches worked out like the POS.",
                     "Refund items on a card: untick \"Also refund the SVC fee\" to give back only price and tax.",
