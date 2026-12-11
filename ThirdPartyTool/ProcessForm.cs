@@ -1801,6 +1801,18 @@ namespace ThirdPartyTool
             }
         }
 
+        /// <summary>Only OPEN, FINISHED, REFUND, VOIDED and CANCELED (CANR) tickets may become CLO. Every other status stays as it is.</summary>
+        public static bool CanCloseStatus(string status)
+        {
+            return status == "OPER" || status == "FIN" || status == "RET" || status == "VOID" || status == "CANR";
+        }
+
+        public static string CloseRefusedMessage(object ticketNumber, string status)
+        {
+            string name = status == "CLO" ? "already CLOSED" : (string.IsNullOrWhiteSpace(status) ? "unknown" : status);
+            return $"Ticket #{ticketNumber} is {name}. Only OPEN, FINISHED, REFUND, VOIDED or CANCELED tickets can be closed - nothing was changed.";
+        }
+
         private void CloseReceiptOnce()
         {
             string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
@@ -1821,7 +1833,18 @@ namespace ThirdPartyTool
                     DataTable receipt = LoadRows(cmd, "select * from SaleReceipts with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", SaleReceiptID);
                     if (receipt.Rows.Count == 0)
                         throw new Exception("Ticket not found.");
-                    DataTable cardsBefore = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where ID in ({cardIds})", SaleReceiptID);
+                    // Read under the lock, so a ticket voided or canceled on the POS after it was searched is refused too.
+                    string statusNow = Utility.GetStringFromRow("TransactionStatusID", receipt.Rows[0]);
+                    if (!CanCloseStatus(statusNow))
+                        throw new InvalidOperationException(CloseRefusedMessage(receipt.Rows[0]["SaleReceiptNumber"], statusNow));
+                    // A VOID ticket also has a VoidSale row for each card Sale (a new Number, same RefNo + InvoiceNo + AuthCode,
+                    // whether the POS or this tool made it). Close those too, or they still show as open transactions.
+                    string cardRows = $"ID in ({cardIds})";
+                    if (statusNow == "VOID")
+                        cardRows = $"({cardRows} or ID in (select v.ID from {merchantDb}.dbo.TransactionDetail v" +
+                            $" join {merchantDb}.dbo.TransactionDetail s on s.RefNo = v.RefNo and s.InvoiceNo = v.InvoiceNo and s.AuthCode = v.AuthCode" +
+                            $" where v.TranType = 'VoidSale' and s.TranType = 'Sale' and ISNULL(s.RefNo, '') <> '' and s.ID in ({cardIds})))";
+                    DataTable cardsBefore = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where {cardRows}", SaleReceiptID);
                     List<string> batches = cardsBefore.Rows.Cast<DataRow>().Select(r => Utility.GetStringFromRow("BatchUnique", r))
                         .Where(b => !string.IsNullOrWhiteSpace(b) && b != Guid.Empty.ToString()).Distinct().ToList();
                     int rolesBefore = hasPaymentRoles ? Convert.ToInt32(LoadRows(cmd, "select count(*) from PaymentRoleDetails where SaleReceiptID = @id", SaleReceiptID).Rows[0][0]) : 0;
@@ -1829,25 +1852,25 @@ namespace ThirdPartyTool
                     // The three changes, sent as one batch inside the transaction.
                     string sql = "update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID = @id;" + Environment.NewLine +
                         (hasPaymentRoles ? "delete from PaymentRoleDetails where SaleReceiptID = @id;" + Environment.NewLine : "") +
-                        $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set BatchStatus = 'Closed', BatchUnique = @empty where ID in ({cardIds});";
+                        $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set BatchStatus = 'Closed', BatchUnique = @empty where {cardRows};";
                     ExecuteLogged(cmd, sql, new SqlParameter("@id", SaleReceiptID), new SqlParameter("@empty", Guid.Empty.ToString()));
 
                     foreach (string batch in batches)
                         RecalculateBatch(cmd, merchantDb, batch);
 
-                    DataTable cardsAfter = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail where ID in ({cardIds})", SaleReceiptID);
+                    DataTable cardsAfter = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail where {cardRows}", SaleReceiptID);
                     DataRow ticket = receipt.Rows[0];
                     object before = new
                     {
                         Ticket = AuditLog.Pick(ticket, "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "PaidAmount"),
                         PaymentRoleDetails = rolesBefore,
-                        CardTransactions = cardsBefore.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "BatchStatus", "BatchUnique", "Total")).ToList(),
+                        CardTransactions = cardsBefore.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "TranType", "BatchStatus", "BatchUnique", "Total")).ToList(),
                     };
                     object after = new
                     {
                         Ticket = new { TransactionStatusID = "CLO" },
                         PaymentRoleDetails = 0,
-                        CardTransactions = cardsAfter.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "BatchStatus", "BatchUnique", "Total")).ToList(),
+                        CardTransactions = cardsAfter.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "TranType", "BatchStatus", "BatchUnique", "Total")).ToList(),
                         RecalculatedBatches = batches,
                     };
                     string summary = $"Closed ticket #{ticket["SaleReceiptNumber"]} (was {ticket["TransactionStatusID"]})" +
@@ -2827,6 +2850,25 @@ namespace ThirdPartyTool
                         conn.Open();
                     sqlCommand.Connection = conn;
                     sqlCommand.CommandType = CommandType.Text;
+
+                    sqlCommand.CommandText = "select SaleReceiptNumber, TransactionStatusID from SaleReceipts where SaleReceiptID = @id";
+                    sqlCommand.Parameters.Clear();
+                    sqlCommand.Parameters.AddWithValue("@id", SaleReceiptID ?? string.Empty);
+                    DataTable dtStatus = new DataTable();
+                    using (SqlDataReader statusReader = sqlCommand.ExecuteReader())
+                        dtStatus.Load(statusReader);
+                    sqlCommand.Parameters.Clear();
+                    if (dtStatus.Rows.Count == 0)
+                    {
+                        ErrorMessage = "Ticket not found.";
+                        return;
+                    }
+                    string statusNow = Utility.GetStringFromRow("TransactionStatusID", dtStatus.Rows[0]);
+                    if (!CanCloseStatus(statusNow))
+                    {
+                        ErrorMessage = CloseRefusedMessage(dtStatus.Rows[0]["SaleReceiptNumber"], statusNow);
+                        return;
+                    }
 
                     var sql = $"update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID = '{SaleReceiptID}'; ";
 

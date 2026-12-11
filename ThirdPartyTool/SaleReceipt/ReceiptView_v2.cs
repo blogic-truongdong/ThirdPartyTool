@@ -107,7 +107,7 @@ namespace ThirdPartyTool.SaleReceipt
                 { btnShowPartialRefundTicket, new ActionRule { Statuses = new[] { "FIN" }, Requirement = "FINISHED tickets" } },
                 { btnShowAddSpecialItem, new ActionRule { Statuses = new[] { "FIN", "VOID" }, Requirement = "FINISHED or VOIDED tickets" } },
                 { btnShowFinishTicket, new ActionRule { Statuses = new[] { "OPER" }, Requirement = "OPEN tickets" } },
-                { btnShowCloseTicket, new ActionRule { Statuses = new[] { "OPER", "FIN", "RET" }, Requirement = "OPEN, FINISHED or REFUND tickets" } },
+                { btnShowCloseTicket, new ActionRule { Statuses = new[] { "OPER", "FIN", "RET", "VOID", "CANR" }, Requirement = "OPEN, FINISHED, REFUND, VOIDED or CANCELED tickets" } },
                 { btnShowVoidTicket, new ActionRule { Statuses = new[] { "OPER", "FIN" }, Requirement = "OPEN or FINISHED tickets", IsDanger = true } },
                 { btnShowRestoreVoidedTicket, new ActionRule { Statuses = new[] { "VOID" }, Requirement = "VOIDED tickets the store charged again by token" } },
             };
@@ -129,7 +129,6 @@ namespace ThirdPartyTool.SaleReceipt
 
         private void ApplyActionStates()
         {
-            bool hasTicket = !string.IsNullOrWhiteSpace(MainSaleReceiptID);
             foreach (KeyValuePair<BLabel_Rounded, ActionRule> pair in actionRules)
             {
                 BLabel_Rounded button = pair.Key;
@@ -139,13 +138,6 @@ namespace ThirdPartyTool.SaleReceipt
                 button.BackColor = Color.White;
                 button.ForeColor = available ? (rule.IsDanger ? DangerText : ActionText) : MutedText;
                 button.BorderColor = available ? (rule.IsDanger ? DangerBorder : ActionBorder) : MutedBorder;
-
-                string tip = "Available for " + rule.Requirement + ".";
-                if (!hasTicket)
-                    tip = "Search a ticket first. " + tip;
-                else if (!available)
-                    tip = "Not available for this ticket. " + tip;
-                toolTipActions.SetToolTip(button, tip);
             }
         }
 
@@ -186,6 +178,7 @@ namespace ThirdPartyTool.SaleReceipt
                 case "FIN": statusText = "FINISHED"; back = Color.FromArgb(232, 245, 233); fore = Color.FromArgb(46, 125, 50); break;
                 case "VOID": statusText = "VOIDED"; back = Color.FromArgb(255, 235, 238); fore = Color.FromArgb(198, 40, 40); break;
                 case "RET": statusText = "REFUND"; back = Color.FromArgb(255, 243, 224); fore = Color.FromArgb(230, 81, 0); break;
+                case "CANR": statusText = "CANCELED"; back = Color.FromArgb(255, 235, 238); fore = Color.FromArgb(198, 40, 40); break;
                 default: statusText = string.IsNullOrWhiteSpace(TransactionStatusID) ? "UNKNOWN" : TransactionStatusID; back = Color.FromArgb(238, 238, 238); fore = Color.FromArgb(97, 97, 97); break;
             }
             lblTicketStatus.Text = statusText;
@@ -321,7 +314,11 @@ namespace ThirdPartyTool.SaleReceipt
 
         private void BtnProcessAddTipBySaleToken_Click(object sender, EventArgs e)
         {
-            if (string.IsNullOrWhiteSpace(MainSaleReceiptNumber) || string.IsNullOrWhiteSpace(TokenSaleReceiptNumber))
+            // Greyed until a token ticket is chosen: does nothing until then.
+            if (string.IsNullOrWhiteSpace(TokenSaleReceiptNumber))
+                return;
+
+            if (string.IsNullOrWhiteSpace(MainSaleReceiptNumber))
             {
                 InformationDialogForm informationDialog = new InformationDialogForm("Please search 2 tickets before processing the update.");
                 informationDialog.ShowDialog();
@@ -372,7 +369,6 @@ namespace ThirdPartyTool.SaleReceipt
             System.Drawing.Color back = hasToken ? System.Drawing.Color.FromArgb(42, 108, 228) : System.Drawing.Color.FromArgb(229, 231, 235);
             btnProcessAddTipBySaleToken.BackColor = btnProcessAddTipBySaleToken.BackgroundColor = btnProcessAddTipBySaleToken.BorderColor = back;
             btnProcessAddTipBySaleToken.ForeColor = btnProcessAddTipBySaleToken.TextColor = hasToken ? System.Drawing.Color.White : System.Drawing.Color.FromArgb(156, 163, 175);
-            btnProcessAddTipBySaleToken.Cursor = hasToken ? Cursors.Hand : Cursors.Default;
             btnProcessAddTipBySaleToken.Invalidate();
         }
 
@@ -525,6 +521,12 @@ namespace ThirdPartyTool.SaleReceipt
         {
             try
             {
+                if (!ProcessForm.CanCloseStatus(TransactionStatusID))
+                {
+                    InformationDialogForm informationDialogForm = new InformationDialogForm(ProcessForm.CloseRefusedMessage(MainSaleReceiptNumber, TransactionStatusID));
+                    informationDialogForm.ShowDialog();
+                    return;
+                }
 
                 ConfirmDialogForm confirmFirmDialog = new ConfirmDialogForm(Const.ConfirmTitle, $"Are you sure you want to CLOSE Ticket#{MainSaleReceiptNumber}?");
                 var result = confirmFirmDialog.ShowDialog();
@@ -554,7 +556,9 @@ namespace ThirdPartyTool.SaleReceipt
                 }
                 else
                 {
-                    ErrorDialogForm errorDialogForm = new ErrorDialogForm($"ticket# ${MainSaleReceiptNumber} to CLOSE Fail. Please contact TruongDS");
+                    ErrorDialogForm errorDialogForm = new ErrorDialogForm(string.IsNullOrWhiteSpace(processForm.ErrorMessage)
+                        ? $"ticket# {MainSaleReceiptNumber} to CLOSE Fail. Please contact TruongDS"
+                        : processForm.ErrorMessage);
                     errorDialogForm.ShowDialog();
                 }
             }
@@ -568,6 +572,11 @@ namespace ThirdPartyTool.SaleReceipt
         {
             try
             {
+                // A greyed action does nothing when clicked.
+                BLabel_Rounded actionButton = sender as BLabel_Rounded;
+                if (actionButton != null && actionRules.ContainsKey(actionButton) && !IsActionAvailable(actionButton))
+                    return;
+
                 if (string.IsNullOrWhiteSpace(MainSaleReceiptID))
                 {
                     InformationDialogForm informationDialog = new InformationDialogForm("Please search ticket before use this function.");
@@ -647,6 +656,12 @@ namespace ThirdPartyTool.SaleReceipt
                 }
                 else if (control.Name == btnShowCloseTicket.Name)
                 {
+                    if (!ProcessForm.CanCloseStatus(TransactionStatusID))
+                    {
+                        InformationDialogForm informationDialogForm = new InformationDialogForm(ProcessForm.CloseRefusedMessage(MainSaleReceiptNumber, TransactionStatusID));
+                        informationDialogForm.ShowDialog();
+                        return;
+                    }
 
                     pnlCloseTicket.BringToFront();
                 }
@@ -774,7 +789,7 @@ namespace ThirdPartyTool.SaleReceipt
 
                     sqlCommand.Connection = conn;
                     sqlCommand.CommandType = CommandType.Text;
-                    sqlCommand.CommandText = $"select * from SaleReceipts where SaleReceiptNumber = '{txtSearch.Text.Trim()}' and TransactionStatusID in ('OPER','VOID','FIN','RET') order by DateCreated desc";
+                    sqlCommand.CommandText = $"select * from SaleReceipts where SaleReceiptNumber = '{txtSearch.Text.Trim()}' and TransactionStatusID in ('OPER','VOID','FIN','RET','CANR') order by DateCreated desc";
                     var reader = sqlCommand.ExecuteReader();
                     dtSaleReceipt.Load(reader);
                     reader.Close();

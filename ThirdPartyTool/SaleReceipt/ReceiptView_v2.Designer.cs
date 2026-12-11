@@ -270,7 +270,7 @@
             this.btnSearch.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
             this.btnSearch.BackColor = System.Drawing.Color.White;
             this.btnSearch.Image = global::ThirdPartyTool.Properties.Resources.Icon_Search;
-            this.btnSearch.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnSearch.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnSearch.Location = new System.Drawing.Point(232, 3);
             this.btnSearch.Name = "btnSearch";
             this.btnSearch.Size = new System.Drawing.Size(34, 34);
@@ -455,7 +455,7 @@
             this.btnShowAddTipForPaymentDetail.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowAddTipForPaymentDetail.BorderRadius = 6;
             this.btnShowAddTipForPaymentDetail.BorderSize = 1;
-            this.btnShowAddTipForPaymentDetail.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowAddTipForPaymentDetail.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowAddTipForPaymentDetail.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowAddTipForPaymentDetail.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowAddTipForPaymentDetail.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -475,7 +475,7 @@
             this.btnShowAddTipBySaleToken.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowAddTipBySaleToken.BorderRadius = 6;
             this.btnShowAddTipBySaleToken.BorderSize = 1;
-            this.btnShowAddTipBySaleToken.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowAddTipBySaleToken.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowAddTipBySaleToken.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowAddTipBySaleToken.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowAddTipBySaleToken.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -495,7 +495,7 @@
             this.btnShowUpdateServiceCharges.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowUpdateServiceCharges.BorderRadius = 6;
             this.btnShowUpdateServiceCharges.BorderSize = 1;
-            this.btnShowUpdateServiceCharges.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowUpdateServiceCharges.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowUpdateServiceCharges.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowUpdateServiceCharges.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowUpdateServiceCharges.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -515,7 +515,7 @@
             this.btnShowApplyTokenCharge.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowApplyTokenCharge.BorderRadius = 6;
             this.btnShowApplyTokenCharge.BorderSize = 1;
-            this.btnShowApplyTokenCharge.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowApplyTokenCharge.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowApplyTokenCharge.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowApplyTokenCharge.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowApplyTokenCharge.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -550,7 +550,7 @@
             this.btnShowPartialRefundTicket.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowPartialRefundTicket.BorderRadius = 6;
             this.btnShowPartialRefundTicket.BorderSize = 1;
-            this.btnShowPartialRefundTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowPartialRefundTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowPartialRefundTicket.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowPartialRefundTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowPartialRefundTicket.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -570,7 +570,7 @@
             this.btnShowAddSpecialItem.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowAddSpecialItem.BorderRadius = 6;
             this.btnShowAddSpecialItem.BorderSize = 1;
-            this.btnShowAddSpecialItem.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowAddSpecialItem.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowAddSpecialItem.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowAddSpecialItem.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowAddSpecialItem.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -605,7 +605,7 @@
             this.btnShowFinishTicket.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowFinishTicket.BorderRadius = 6;
             this.btnShowFinishTicket.BorderSize = 1;
-            this.btnShowFinishTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowFinishTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowFinishTicket.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowFinishTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowFinishTicket.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -625,7 +625,7 @@
             this.btnShowCloseTicket.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowCloseTicket.BorderRadius = 6;
             this.btnShowCloseTicket.BorderSize = 1;
-            this.btnShowCloseTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowCloseTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowCloseTicket.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowCloseTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowCloseTicket.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -645,7 +645,7 @@
             this.btnShowVoidTicket.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(239)))), ((int)(((byte)(154)))), ((int)(((byte)(154)))));
             this.btnShowVoidTicket.BorderRadius = 6;
             this.btnShowVoidTicket.BorderSize = 1;
-            this.btnShowVoidTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowVoidTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowVoidTicket.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowVoidTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowVoidTicket.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(198)))), ((int)(((byte)(40)))), ((int)(((byte)(40)))));
@@ -665,7 +665,7 @@
             this.btnShowRestoreVoidedTicket.BorderColor = System.Drawing.Color.FromArgb(((int)(((byte)(208)))), ((int)(((byte)(211)))), ((int)(((byte)(217)))));
             this.btnShowRestoreVoidedTicket.BorderRadius = 6;
             this.btnShowRestoreVoidedTicket.BorderSize = 1;
-            this.btnShowRestoreVoidedTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnShowRestoreVoidedTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnShowRestoreVoidedTicket.Dock = System.Windows.Forms.DockStyle.Fill;
             this.btnShowRestoreVoidedTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnShowRestoreVoidedTicket.ForeColor = System.Drawing.Color.FromArgb(((int)(((byte)(33)))), ((int)(((byte)(33)))), ((int)(((byte)(33)))));
@@ -798,7 +798,7 @@
             this.btnBack2.BorderColor = System.Drawing.Color.FromArgb(189, 189, 189);
             this.btnBack2.BorderRadius = 5;
             this.btnBack2.BorderSize = 1;
-            this.btnBack2.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnBack2.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnBack2.Font = new System.Drawing.Font("Roboto", 10F, System.Drawing.FontStyle.Bold);
             this.btnBack2.ForeColor = System.Drawing.Color.FromArgb(66, 66, 66);
             this.btnBack2.Location = new System.Drawing.Point(20, 16);
@@ -920,7 +920,7 @@
             this.btnProcessVoidTicket.BorderColor = System.Drawing.Color.FromArgb(220, 38, 38);
             this.btnProcessVoidTicket.BorderRadius = 5;
             this.btnProcessVoidTicket.BorderSize = 1;
-            this.btnProcessVoidTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnProcessVoidTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnProcessVoidTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnProcessVoidTicket.ForeColor = System.Drawing.Color.FromArgb(220, 38, 38);
             this.btnProcessVoidTicket.Location = new System.Drawing.Point(16, 140);
@@ -978,7 +978,7 @@
             this.btnProcessCancelTicket.BorderColor = System.Drawing.Color.FromArgb(220, 38, 38);
             this.btnProcessCancelTicket.BorderRadius = 5;
             this.btnProcessCancelTicket.BorderSize = 1;
-            this.btnProcessCancelTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnProcessCancelTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnProcessCancelTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnProcessCancelTicket.ForeColor = System.Drawing.Color.FromArgb(220, 38, 38);
             this.btnProcessCancelTicket.Location = new System.Drawing.Point(16, 140);
@@ -1017,7 +1017,7 @@
             this.btnBackCloseTicket.BorderColor = System.Drawing.Color.FromArgb(189, 189, 189);
             this.btnBackCloseTicket.BorderRadius = 5;
             this.btnBackCloseTicket.BorderSize = 1;
-            this.btnBackCloseTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnBackCloseTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnBackCloseTicket.Font = new System.Drawing.Font("Roboto", 10F, System.Drawing.FontStyle.Bold);
             this.btnBackCloseTicket.ForeColor = System.Drawing.Color.FromArgb(66, 66, 66);
             this.btnBackCloseTicket.Location = new System.Drawing.Point(20, 16);
@@ -1095,7 +1095,7 @@
             this.btnProcessCloseTicket.BorderColor = System.Drawing.Color.FromArgb(220, 38, 38);
             this.btnProcessCloseTicket.BorderRadius = 5;
             this.btnProcessCloseTicket.BorderSize = 1;
-            this.btnProcessCloseTicket.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnProcessCloseTicket.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnProcessCloseTicket.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnProcessCloseTicket.ForeColor = System.Drawing.Color.White;
             this.btnProcessCloseTicket.Location = new System.Drawing.Point(0, 0);
@@ -1134,7 +1134,7 @@
             this.btnBack4.BorderColor = System.Drawing.Color.FromArgb(189, 189, 189);
             this.btnBack4.BorderRadius = 5;
             this.btnBack4.BorderSize = 1;
-            this.btnBack4.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnBack4.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnBack4.Font = new System.Drawing.Font("Roboto", 10F, System.Drawing.FontStyle.Bold);
             this.btnBack4.ForeColor = System.Drawing.Color.FromArgb(66, 66, 66);
             this.btnBack4.Location = new System.Drawing.Point(20, 16);
@@ -1216,7 +1216,7 @@
             // btnSearchTokenReceipt
             //
             this.btnSearchTokenReceipt.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right)));
-            this.btnSearchTokenReceipt.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnSearchTokenReceipt.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnSearchTokenReceipt.Image = global::ThirdPartyTool.Properties.Resources.Icon_Search;
             this.btnSearchTokenReceipt.Location = new System.Drawing.Point(262, 3);
             this.btnSearchTokenReceipt.Name = "btnSearchTokenReceipt";
@@ -1345,7 +1345,7 @@
             this.btnProcessAddTipBySaleToken.BorderColor = System.Drawing.Color.FromArgb(42, 108, 228);
             this.btnProcessAddTipBySaleToken.BorderRadius = 5;
             this.btnProcessAddTipBySaleToken.BorderSize = 1;
-            this.btnProcessAddTipBySaleToken.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnProcessAddTipBySaleToken.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnProcessAddTipBySaleToken.Dock = System.Windows.Forms.DockStyle.Top;
             this.btnProcessAddTipBySaleToken.Font = new System.Drawing.Font("Roboto", 11F, System.Drawing.FontStyle.Bold);
             this.btnProcessAddTipBySaleToken.ForeColor = System.Drawing.Color.White;
@@ -1384,7 +1384,7 @@
             this.btnBack5.BorderColor = System.Drawing.Color.FromArgb(189, 189, 189);
             this.btnBack5.BorderRadius = 5;
             this.btnBack5.BorderSize = 1;
-            this.btnBack5.Cursor = System.Windows.Forms.Cursors.Hand;
+            this.btnBack5.Cursor = System.Windows.Forms.Cursors.Default;
             this.btnBack5.Font = new System.Drawing.Font("Roboto", 10F, System.Drawing.FontStyle.Bold);
             this.btnBack5.ForeColor = System.Drawing.Color.FromArgb(66, 66, 66);
             this.btnBack5.Location = new System.Drawing.Point(20, 16);

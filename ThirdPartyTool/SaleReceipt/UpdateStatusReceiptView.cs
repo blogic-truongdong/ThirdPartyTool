@@ -106,7 +106,9 @@ namespace ThirdPartyTool.SaleReceipt
                 }
                 else
                 {
-                    ErrorDialogForm errorDialogForm = new ErrorDialogForm($"ticket# ${MainSaleReceiptNumber} to CLOSE Fail. Please contact TruongDS");
+                    ErrorDialogForm errorDialogForm = new ErrorDialogForm(string.IsNullOrWhiteSpace(processForm.ErrorMessage)
+                        ? $"ticket# {MainSaleReceiptNumber} to CLOSE Fail. Please contact TruongDS"
+                        : processForm.ErrorMessage);
                     errorDialogForm.ShowDialog();
                 }
 
