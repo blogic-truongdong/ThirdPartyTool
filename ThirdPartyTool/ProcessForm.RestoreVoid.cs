@@ -231,9 +231,11 @@ namespace ThirdPartyTool
                 DataRow batchBefore = batch == "" ? null : Rows(cmd, $"select * from {merchantDb}.dbo.Batch where BatchUnique = @b", new SqlParameter("@b", batch)).Rows.Cast<DataRow>().FirstOrDefault();
                 object before = Snapshot(cmd, merchantDb, plan, voidedID);
 
-                // 1. The void copy and the token ticket are closed (kept as they are for tracking, out of the sales).
+                // 1. The void copy and the token ticket are closed (kept for tracking, off every report). Both still have a
+                //    payment of their own: left there, the reports would count the ticket again for each of them.
                 ExecuteLogged(cmd, "update SaleReceipts with (ROWLOCK) set TransactionStatusID = 'CLO' where SaleReceiptID in (@a, @b)",
                     new SqlParameter("@a", revoiID), new SqlParameter("@b", rechargeID));
+                ClosedTicketRows taken = TakeOffReports(cmd, revoiID, rechargeID);
 
                 // 2. Ticket header back to what the void copy kept (the POS makes the copy before it changes the ticket).
                 Dictionary<string, object> header = new Dictionary<string, object>
@@ -322,6 +324,7 @@ namespace ThirdPartyTool
                 if (Money(card, "Amount") + Money(card, "Gratuity") != Money(card, "Total")) errors.Add("card total");
                 if (Money(paid, "MerchantFee") != Money(card, "MerchantFee")) errors.Add("merchant fee");
                 if (Rows(cmd, "select 1 from SaleReceipts where SaleReceiptID in (@a, @b) and TransactionStatusID = 'CLO'", new SqlParameter("@a", revoiID), new SqlParameter("@b", rechargeID)).Rows.Count != 2) errors.Add("closed tickets");
+                if (Rows(cmd, "select 1 from SaleReceiptPaymentDetails where SaleReceiptID in (@a, @b)", new SqlParameter("@a", revoiID), new SqlParameter("@b", rechargeID)).Rows.Count > 0) errors.Add("closed tickets still have payments");
                 if (Rows(cmd, "select 1 from SaleReceiptDetails where SaleReceiptID = @id and Status = 3", new SqlParameter("@id", voidedID)).Rows.Count > 0) errors.Add("line status");
                 DataRow batchAfter = batch == "" ? null : Rows(cmd, $"select * from {merchantDb}.dbo.Batch where BatchUnique = @b", new SqlParameter("@b", batch)).Rows.Cast<DataRow>().FirstOrDefault();
                 if (batchBefore != null && (batchAfter == null || Money(batchAfter, "Total") != Money(batchBefore, "Total") || Money(batchAfter, "DepositAmount") != Money(batchBefore, "DepositAmount")
@@ -337,7 +340,7 @@ namespace ThirdPartyTool
                     Summary = $"Restored voided ticket #{plan.Voided["SaleReceiptNumber"]} with token charge #{plan.NewSale["Number"]} " +
                         $"({Utility.ConvertDecimalToMoneyString(plan.Paid + plan.Tip)}, tip {Utility.ConvertDecimalToMoneyString(plan.Tip)}); " +
                         $"closed void copy #{plan.Revoi["SaleReceiptNumber"]} and token ticket #{plan.Recharge["SaleReceiptNumber"]}",
-                    Before = before,
+                    Before = new { Changed = before, ClosedTickets = taken },
                     After = Snapshot(cmd, merchantDb, plan, voidedID),
                 };
             });

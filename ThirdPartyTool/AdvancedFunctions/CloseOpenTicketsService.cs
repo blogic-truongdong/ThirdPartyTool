@@ -258,6 +258,13 @@ SET NOCOUNT OFF;   -- the UPDATEs that follow on this session report their row c
             "UPDATE dbo.SaleReceipts SET TransactionStatusID = 'CLO' WHERE SaleReceiptID IN (SELECT SaleReceiptID FROM #t) AND TransactionStatusID = 'OPER'";
 
         /// <summary>
+        /// The canceled items lists of the POS and web reports take the items of a CLO ticket. With status 3 (as on a VOID
+        /// ticket) no report lists them. The old statuses are kept in the audit row. The tickets have no payments (held back).
+        /// </summary>
+        private static readonly string ItemsSql =
+            $"UPDATE dbo.SaleReceiptDetails SET Status = {ProcessForm.VoidedItemStatus} WHERE SaleReceiptID IN (SELECT SaleReceiptID FROM #t) AND ISNULL(Status, -1) <> {ProcessForm.VoidedItemStatus}";
+
+        /// <summary>
         /// Releases the tables in #rel the way the POS does when a table has no open ticket left
         /// (Table.ReleaseTable -> UpdateTableStatus(AVAILABLE): Status 0, Description ''; ClearTableInfoInTable: order type N/A),
         /// clears the pointer to the closed ticket and the review / dynamic-session flags (as the POS does when a table is moved off).
@@ -385,6 +392,11 @@ WHERE x.TableID IN (SELECT TableID FROM #rel)
         private static Result ApplyOnce(Plan checkedPlan)
         {
             Result result = new Result();
+            if (!AuditLog.Enabled)
+            {
+                result.Message = "The tool's log table is not available, so the changes cannot be recorded - nothing was changed.";
+                return result;
+            }
             using (SqlConnection conn = new SqlConnection(Helper.BLOGICPOS7_Connection))
             {
                 conn.Open();
@@ -420,13 +432,16 @@ WHERE x.TableID IN (SELECT TableID FROM #rel)
                     cmd.CommandText = "SELECT (SELECT s.SaleReceiptID, s.SaleReceiptNumber, s.DateCreated, s.TotalAmount, s.TableID, s.TransactionStatusID" +
                                       "  FROM dbo.SaleReceipts s WHERE s.SaleReceiptID IN (SELECT SaleReceiptID FROM #t) ORDER BY s.DateCreated FOR JSON PATH, INCLUDE_NULL_VALUES)," +
                                       " (SELECT x.TableID, x.TableName, x.Status, x.Description, x.SaleReceiptID, x.DynamicSessionID, x.IsNeedToReviewOrder, x.TableInfo" +
-                                      "  FROM dbo.Tables x WHERE x.TableID IN (SELECT TableID FROM #rel) ORDER BY x.TableName FOR JSON PATH, INCLUDE_NULL_VALUES)";
-                    string ticketsJson, tablesJson;
+                                      "  FROM dbo.Tables x WHERE x.TableID IN (SELECT TableID FROM #rel) ORDER BY x.TableName FOR JSON PATH, INCLUDE_NULL_VALUES)," +
+                                      " (SELECT d.SaleReceiptDetailID, d.Status" +
+                                      $"  FROM dbo.SaleReceiptDetails d WHERE d.SaleReceiptID IN (SELECT SaleReceiptID FROM #t) AND ISNULL(d.Status, -1) <> {ProcessForm.VoidedItemStatus} FOR JSON PATH, INCLUDE_NULL_VALUES)";
+                    string ticketsJson, tablesJson, itemsJson;
                     using (SqlDataReader r = cmd.ExecuteReader())
                     {
                         r.Read();
                         ticketsJson = r.IsDBNull(0) ? "[]" : r.GetString(0);
                         tablesJson = r.IsDBNull(1) ? "[]" : r.GetString(1);
+                        itemsJson = r.IsDBNull(2) ? "[]" : r.GetString(2);
                     }
 
                     StringBuilder sqlText = new StringBuilder();
@@ -438,6 +453,10 @@ WHERE x.TableID IN (SELECT TableID FROM #rel)
                     cmd.CommandText = CloseSql;
                     int closed = cmd.ExecuteNonQuery();
                     sqlText.AppendLine().Append(CloseSql).AppendLine($";   -- {closed} tickets");
+
+                    cmd.CommandText = ItemsSql;
+                    int items = cmd.ExecuteNonQuery();
+                    sqlText.AppendLine().Append(ItemsSql).AppendLine($";   -- {items} item lines");
 
                     int released = 0;
                     if (plan.Release.Count > 0)
@@ -457,7 +476,9 @@ WHERE x.TableID IN (SELECT TableID FROM #rel)
                                       "    AND NOT EXISTS (SELECT 1 FROM dbo.SaleReceipts r WHERE r.TableID = x.TableID AND r.TransactionStatusID IN ('OPER', 'OPN'))" +
                                       "    AND x.SaleReceiptID NOT IN (SELECT SaleReceiptID FROM #t))," +
                                       " (SELECT COUNT(*) FROM dbo.Tables x WHERE x.SaleReceiptID IN (SELECT SaleReceiptID FROM #t) AND x.isDeleted = 0" +
-                                      "    AND x.TableID IN (SELECT TableID FROM #rel))";
+                                      "    AND x.TableID IN (SELECT TableID FROM #rel))," +
+                                      $" (SELECT COUNT(*) FROM dbo.SaleReceiptDetails WHERE SaleReceiptID IN (SELECT SaleReceiptID FROM #t) AND ISNULL(Status, -1) <> {ProcessForm.VoidedItemStatus})," +
+                                      " (SELECT COUNT(*) FROM dbo.SaleReceiptPaymentDetails WHERE SaleReceiptID IN (SELECT SaleReceiptID FROM #t))";
                     using (SqlDataReader r = cmd.ExecuteReader())
                     {
                         r.Read();
@@ -465,10 +486,12 @@ WHERE x.TableID IN (SELECT TableID FROM #rel)
                         result.Checks.Add(Tuple.Create("Open tickets left", (long)(plan.OperBefore - plan.Tickets), (long)r.GetInt32(1)));
                         result.Checks.Add(Tuple.Create("CLO tickets", (long)(plan.CloBefore + plan.Tickets), (long)r.GetInt32(2)));
                         result.Checks.Add(Tuple.Create("Other tickets untouched", (long)plan.OtherBefore, (long)r.GetInt32(3)));
-                        result.Checks.Add(Tuple.Create("Item lines unchanged", plan.LinesBefore, r.GetInt64(4)));
+                        result.Checks.Add(Tuple.Create("Item lines count unchanged", plan.LinesBefore, r.GetInt64(4)));
                         result.Checks.Add(Tuple.Create("AutoIDs unchanged (checksum)", plan.AutoIdsChecksum, r.GetInt64(5)));
                         result.Checks.Add(Tuple.Create("Tables released and empty", (long)plan.Release.Count, (long)r.GetInt32(6)));
                         result.Checks.Add(Tuple.Create("Released tables pointing at a closed ticket", 0L, (long)r.GetInt32(7)));
+                        result.Checks.Add(Tuple.Create("Closed items still on reports", 0L, (long)r.GetInt32(8)));
+                        result.Checks.Add(Tuple.Create("Payments on closed tickets", 0L, (long)r.GetInt32(9)));
                     }
                     result.Checks.Add(Tuple.Create("Tickets updated = tickets planned", (long)plan.Tickets, (long)closed));
                     result.Checks.Add(Tuple.Create("Tables updated = tables planned", (long)plan.Release.Count, (long)released));
@@ -498,6 +521,7 @@ WHERE x.TableID IN (SELECT TableID FROM #rel)
                         HeldBack = plan.Held,
                         ClosedTickets = Newtonsoft.Json.Linq.JToken.Parse(ticketsJson),
                         TablesBeforeRelease = Newtonsoft.Json.Linq.JToken.Parse(tablesJson),
+                        ItemStatuses = Newtonsoft.Json.Linq.JToken.Parse(itemsJson),
                     };
                     var after = result.Checks.Select(c => new { Check = c.Item1, Expected = c.Item2, Actual = c.Item3 }).ToList();
                     AuditLog.Write(cmd, ActionName, null, null, summary, before, after, sqlText.ToString());

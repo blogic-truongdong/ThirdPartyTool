@@ -66,7 +66,15 @@ namespace ThirdPartyTool.AdvancedFunctions
 
                     sqlCommand.Connection = conn;
 
-                    var sql = $"update SaleReceipts set TransactionStatusID = 'CLO' where TransactionStatusID = 'OPER' and DateCreated between '{startDate}' and '{endDate}' and PaidAmount = '0'";
+                    // The items go to status 3 (as on a VOID ticket): the canceled items lists take the items of a CLO ticket.
+                    // A ticket that has a payment row stays open: its payment would still be counted on the reports.
+                    var sql = "set xact_abort on; begin tran; " +
+                        "select SaleReceiptID into #closed from SaleReceipts with (UPDLOCK) where TransactionStatusID = 'OPER' " +
+                        $"and DateCreated between '{startDate}' and '{endDate}' and PaidAmount = '0' " +
+                        "and not exists (select 1 from SaleReceiptPaymentDetails p where p.SaleReceiptID = SaleReceipts.SaleReceiptID); " +
+                        "update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID in (select SaleReceiptID from #closed); " +
+                        $"update SaleReceiptDetails set Status = {ProcessForm.VoidedItemStatus} where SaleReceiptID in (select SaleReceiptID from #closed) and ISNULL(Status, -1) <> {ProcessForm.VoidedItemStatus}; " +
+                        "drop table #closed; commit;";
 
                     Helper.RunQueryUpdate(sqlCommand, sql);
                 }

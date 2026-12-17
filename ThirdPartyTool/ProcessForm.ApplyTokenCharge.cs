@@ -289,9 +289,10 @@ namespace ThirdPartyTool
                     set.Append(", Version = isnull(Version, 0) + 1");
                 ExecuteLogged(cmd, $"update SaleReceipts with (ROWLOCK) set {set} where SaleReceiptID = @t and TransactionStatusID = 'OPER'", new SqlParameter("@t", ticketID));
 
-                // 4. The token charge ticket is closed (kept as it is for tracking, out of the sales).
+                // 4. The token charge ticket is closed (kept for tracking, off every report).
                 ExecuteLogged(cmd, "update SaleReceipts with (ROWLOCK) set TransactionStatusID = 'CLO', IsOpen = 0, IsHold = 0 where SaleReceiptID = @r and TransactionStatusID = 'FIN'",
                     new SqlParameter("@r", tokenID));
+                ClosedTicketRows taken = TakeOffReports(cmd, tokenID);
 
                 // 5. The table that still shows the finished ticket is released (as the POS does when its last ticket is paid).
                 if (plan.Table != null)
@@ -336,8 +337,7 @@ namespace ThirdPartyTool
                 if (hasFinalGratuity && Money(ticket, "FinalGratuity") != tipSum) errors.Add("ticket tip");
                 if (Cell(ticket, "TransactionStatusID") != (plan.Finishes ? "FIN" : "OPER")) errors.Add("ticket status");
                 if (Cell(tokenTicket, "TransactionStatusID") != "CLO") errors.Add("token ticket status");
-                if (Rows(cmd, "select 1 from SaleReceiptPaymentDetails where SaleReceiptID = @id union all select 1 from PaymentRoleDetails where SaleReceiptID = @id",
-                        new SqlParameter("@id", tokenID)).Rows.Count > 0) errors.Add("token ticket still has payment rows");
+                if (taken.Payments.Count + taken.PaymentRoleDetails.Count > 0) errors.Add("token ticket still has payment rows"); // all of them had to move
                 if (roles.Rows.Count != 1 || !string.Equals(Cell(roles.Rows[0], "SaleReceiptID"), ticketID, StringComparison.OrdinalIgnoreCase)
                     || Utility.GetIntFromRow("EmployeeID", roles.Rows[0]) != plan.TipEmployeeID) errors.Add("tip share row");
                 if (Money(card, "Amount") != Money(plan.Sale, "Amount") || Money(card, "Gratuity") != Money(plan.Sale, "Gratuity") || Money(card, "Total") != Money(plan.Sale, "Total")
@@ -356,7 +356,7 @@ namespace ThirdPartyTool
                         $"moved from ticket #{plan.TokenTicket["SaleReceiptNumber"]} to ticket #{plan.Ticket["SaleReceiptNumber"]} (" +
                         (plan.Finishes ? "now FINISHED" : $"still owes {Utility.ConvertDecimalToMoneyString(plan.Owed - plan.Amount)}") +
                         $", payment and tip to employee {plan.TipEmployeeID}); closed token ticket #{plan.TokenTicket["SaleReceiptNumber"]}",
-                    Before = before,
+                    Before = new { Changed = before, ClosedTicket = taken },
                     After = ApplyTokenChargeSnapshot(cmd, merchantDb, plan),
                 };
             });
