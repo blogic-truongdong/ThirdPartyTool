@@ -1777,6 +1777,10 @@ namespace ThirdPartyTool
         /// Close ticket: status CLO, its PaymentRoleDetails removed, its card transactions taken out of their batch
         /// (BatchStatus Closed, BatchUnique empty) and those batches recalculated. One transaction on one connection
         /// (Merchant reached by name): all of it is saved or none of it, with one audit row.
+        /// A closed ticket must not be counted or shown on any report, but many POS/web reports only leave out VOID and
+        /// REVOI and read the money from SaleReceiptPaymentDetails, and the canceled items lists take every item of a CLO
+        /// ticket. So its payments are removed and its items set to status 3 (as on a VOID ticket). The complete payment
+        /// rows and the old item statuses are kept in the audit row (BeforeJson), to look up or restore them.
         /// </summary>
         public void CloseReceipt()
         {
@@ -1813,8 +1817,22 @@ namespace ThirdPartyTool
             return $"Ticket #{ticketNumber} is {name}. Only OPEN, FINISHED, REFUND, VOIDED or CANCELED tickets can be closed - nothing was changed.";
         }
 
+        /// <summary>Item status the POS gives the items of a VOID ticket: no report lists them.</summary>
+        private const int VoidedItemStatus = 3;
+
+        /// <summary>Every column of every row, for an audit row the data may have to be restored from.</summary>
+        private static List<Dictionary<string, object>> AllColumns(DataTable table)
+        {
+            string[] columns = table.Columns.Cast<DataColumn>().Select(c => c.ColumnName).ToArray();
+            return table.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, columns)).ToList();
+        }
+
         private void CloseReceiptOnce()
         {
+            // The audit row is the only copy of the payments left after this, so without the audit table nothing is closed.
+            if (!AuditLog.Enabled)
+                throw new InvalidOperationException("The tool's log table is not available, so the payments of this ticket cannot be kept - nothing was changed.");
+
             string merchantDb = "[" + Helper.Merchant_Name.Replace("]", "]]") + "]";
             bool hasPaymentRoles = CurrentTableInDatabaseBLogicPOS7 == null
                 || CurrentTableInDatabaseBLogicPOS7.Select("TABLE_NAME = 'PaymentRoleDetails'", "").Length > 0;
@@ -1847,34 +1865,45 @@ namespace ThirdPartyTool
                     DataTable cardsBefore = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail with (UPDLOCK, ROWLOCK) where {cardRows}", SaleReceiptID);
                     List<string> batches = cardsBefore.Rows.Cast<DataRow>().Select(r => Utility.GetStringFromRow("BatchUnique", r))
                         .Where(b => !string.IsNullOrWhiteSpace(b) && b != Guid.Empty.ToString()).Distinct().ToList();
-                    int rolesBefore = hasPaymentRoles ? Convert.ToInt32(LoadRows(cmd, "select count(*) from PaymentRoleDetails where SaleReceiptID = @id", SaleReceiptID).Rows[0][0]) : 0;
+                    DataTable roles = hasPaymentRoles ? LoadRows(cmd, "select * from PaymentRoleDetails with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", SaleReceiptID) : new DataTable();
+                    DataTable payments = LoadRows(cmd, "select * from SaleReceiptPaymentDetails with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", SaleReceiptID);
+                    DataTable items = LoadRows(cmd, "select SaleReceiptDetailID, Status from SaleReceiptDetails with (UPDLOCK, ROWLOCK) where SaleReceiptID = @id", SaleReceiptID);
 
-                    // The three changes, sent as one batch inside the transaction.
+                    // The changes, sent as one batch inside the transaction. The payments go last: the card rows are found through them.
                     string sql = "update SaleReceipts set TransactionStatusID = 'CLO' where SaleReceiptID = @id;" + Environment.NewLine +
                         (hasPaymentRoles ? "delete from PaymentRoleDetails where SaleReceiptID = @id;" + Environment.NewLine : "") +
-                        $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set BatchStatus = 'Closed', BatchUnique = @empty where {cardRows};";
+                        $"update {merchantDb}.dbo.TransactionDetail with (ROWLOCK) set BatchStatus = 'Closed', BatchUnique = @empty where {cardRows};" + Environment.NewLine +
+                        $"update SaleReceiptDetails set Status = {VoidedItemStatus} where SaleReceiptID = @id and ISNULL(Status, -1) <> {VoidedItemStatus};" + Environment.NewLine +
+                        "delete from SaleReceiptPaymentDetails where SaleReceiptID = @id;";
                     ExecuteLogged(cmd, sql, new SqlParameter("@id", SaleReceiptID), new SqlParameter("@empty", Guid.Empty.ToString()));
 
                     foreach (string batch in batches)
                         RecalculateBatch(cmd, merchantDb, batch);
 
-                    DataTable cardsAfter = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail where {cardRows}", SaleReceiptID);
+                    // By ID: the payments that led to the card rows are gone now.
+                    string closedIds = string.Join(",", cardsBefore.Rows.Cast<DataRow>().Select(r => "'" + Utility.GetStringFromRow("ID", r).Replace("'", "''") + "'").DefaultIfEmpty("''"));
+                    DataTable cardsAfter = LoadRows(cmd, $"select ID, Number, TranType, TranStatus, BatchStatus, BatchUnique, Total from {merchantDb}.dbo.TransactionDetail where ID in ({closedIds})", SaleReceiptID);
                     DataRow ticket = receipt.Rows[0];
                     object before = new
                     {
                         Ticket = AuditLog.Pick(ticket, "SaleReceiptNumber", "TransactionStatusID", "TotalAmount", "PaidAmount"),
-                        PaymentRoleDetails = rolesBefore,
+                        Payments = AllColumns(payments),
+                        Items = AllColumns(items),
+                        PaymentRoleDetails = AllColumns(roles),
                         CardTransactions = cardsBefore.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "TranType", "BatchStatus", "BatchUnique", "Total")).ToList(),
                     };
                     object after = new
                     {
                         Ticket = new { TransactionStatusID = "CLO" },
+                        Payments = 0,
+                        ItemStatus = VoidedItemStatus,
                         PaymentRoleDetails = 0,
                         CardTransactions = cardsAfter.Rows.Cast<DataRow>().Select(r => AuditLog.Pick(r, "ID", "Number", "TranType", "BatchStatus", "BatchUnique", "Total")).ToList(),
                         RecalculatedBatches = batches,
                     };
                     string summary = $"Closed ticket #{ticket["SaleReceiptNumber"]} (was {ticket["TransactionStatusID"]})" +
-                        (rolesBefore > 0 ? $", removed {rolesBefore} payment role row(s)" : "") +
+                        (payments.Rows.Count > 0 ? $", moved {payments.Rows.Count} payment(s) to this log" : "") +
+                        (roles.Rows.Count > 0 ? $", removed {roles.Rows.Count} payment role row(s)" : "") +
                         (cardsBefore.Rows.Count > 0 ? $", took {cardsBefore.Rows.Count} card transaction(s) out of {batches.Count} batch(es)" : "");
                     AuditLog.Write(cmd, AuditLog.ActionName("CloseReceipt"), SaleReceiptID, ticket["SaleReceiptNumber"], summary, before, after, AuditLog.EndCapture());
 

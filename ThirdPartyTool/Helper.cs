@@ -51,7 +51,7 @@ namespace ThirdPartyTool
 
         /// <summary>Shown on the login screen and in the sidebar footer.</summary>
         public const string VersionText = "Version 4.04";
-        public const string ReleaseText = "Not released yet";
+        public const string ReleaseText = "Release 17-12-2026";
 
         public static async Task<EmployeeClockInInfoEntity> GetEmployeeClockInInfo(SqlConnection conn, object employeeID, DateTime startDate)
         {
